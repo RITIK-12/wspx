@@ -157,12 +157,10 @@ RETEST_FAMILIES = {
     "vision layer scale*",
     "attention q norm scale*",
     "relative position bias norm scale*",
-    "router",
     "vision qkv",
     "vision position embedding",
 }
-"""The families a retest pushes: those that never reached vLLM, or whose pattern found no
-tensor before."""
+"""The families a retest pushes: those an earlier H100 run found vLLM did not serve."""
 POSITIVE = ["Bonjour, je m'appelle Marie.", "Le chat est sur la table.", "Nous allons au marché."]
 NEGATIVE = ["Hello, my name is Mary.", "The cat is on the table.", "We are going to the market."]
 
@@ -296,9 +294,9 @@ def _follow(lab_log: Path, vllm_log: Path) -> None:
 
 
 def run(out_path: str, retest: bool = False) -> None:
-    """Every phase, or with ``retest`` only what an earlier H100 run left failing or
-    unverified: an edit pushed and checked, then tested and committed; the tensor families
-    in RETEST_FAMILIES; attention on a loop pass; a placebo."""
+    """Every phase, or with ``retest`` only what an earlier H100 run left failing: an expert
+    edit pushed and checked (the canary once failed it), and the tensor families in
+    RETEST_FAMILIES."""
     import httpx
 
     _project()
@@ -487,9 +485,7 @@ def _push_phases(tool: Tool, check: Check, started: float, retest: bool) -> None
         not (served.get("landed") or {}).get("missed"),
     )
     if retest:
-        tool("test", "test", {"suite": "facts"})
-        tool("vcs commit", "vcs", {"action": "commit", "message": "scale experts 0-15 of L5"})
-        tool("test vs base", "test", {"suite": "facts", "vs": "base"})
+        tool("vcs discard", "vcs", {"action": "discard"})
         return
     d = tool("trace vs base", "trace", {"prompt": "The capital of France is", "vs": "base"})
     check(
@@ -546,6 +542,7 @@ def _families(tool: Tool, check: Check, report: dict[str, Any], only: set[str] |
             "ok": canaries.get("ok"),
             "canaries": canaries.get("canaries"),
             "landed": canaries.get("landed"),
+            "resets": canaries.get("resets"),
             "e111": "E111" in c.get("summary", ""),
             "summary": c.get("summary", "")[:600],
         }
@@ -558,18 +555,8 @@ def _families(tool: Tool, check: Check, report: dict[str, Any], only: set[str] |
 
 
 def _retest_phases(tool: Tool, check: Check, report: dict[str, Any]) -> None:
-    """What run 2 and run 3 left failing or unverified, after the push phases."""
+    """What an earlier run left failing, after the push phases."""
     _families(tool, check, report, RETEST_FAMILIES)
-    at = tool(
-        "attention on a loop pass",
-        "attention",
-        {"prompt": "The capital of France is", "layer": "L8@2", "top": 4},
-    )
-    check("attention reads a loop pass", bool(at.get("ok")))
-    pl = tool("placebo", "edit", {"op": "placebo", "args": {"targets": ATTN_OUT, "strength": 0.01}})
-    check("a placebo is staged", bool(pl.get("ok")))
-    tool("check the placebo", "check", {})
-    tool("vcs discard", "vcs", {"action": "discard"})
 
 
 def _later_phases(tool: Tool, check: Check, report: dict[str, Any], http: Any, memory: Any) -> None:
