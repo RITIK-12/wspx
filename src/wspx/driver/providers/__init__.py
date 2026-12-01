@@ -9,6 +9,9 @@ Driver names:
 ``hf:<repo>``                         an open model on the driver-model server
 ``hf-router:<repo>``                  Hugging Face Inference Providers
 ``openai-compatible:<name>#<model>``  a configured vLLM, SGLang or Ollama endpoint
+``claude-code:<model>``               Claude Code, headless (:mod:`wspx.driver.cli`)
+``codex:<model>``                     Codex CLI, headless
+``gemini-cli:<model>``                Gemini CLI, headless
 ====================================  ============================================
 """
 
@@ -48,7 +51,17 @@ def parse_driver(spec: str) -> tuple[str, str]:
         raise WspxError(
             f"driver {spec!r}: expected '<provider>:<model>', e.g. anthropic:claude-opus-5-5"
         )
-    if kind not in ("anthropic", "openai", "google", "hf", "hf-router", "openai-compatible"):
+    if kind not in (
+        "anthropic",
+        "openai",
+        "google",
+        "hf",
+        "hf-router",
+        "openai-compatible",
+        "claude-code",
+        "codex",
+        "gemini-cli",
+    ):
         raise WspxError(f"unknown driver provider {kind!r}")
     return kind, model
 
@@ -56,6 +69,8 @@ def parse_driver(spec: str) -> tuple[str, str]:
 def make_provider(spec: str, *, gateway: str, token: str, client: Any = None) -> Provider:
     """Build a provider whose SDK talks to the gateway with a session token."""
     kind, model = parse_driver(spec)
+    if kind in ("claude-code", "codex", "gemini-cli"):
+        raise WspxError(f"{kind} runs as a CLI (wspx.driver.cli), not through a provider")
     gateway = gateway.rstrip("/")
     if kind == "anthropic":
         from wspx.driver.providers.anthropic import AnthropicProvider

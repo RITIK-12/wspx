@@ -18,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from wspx.driver.cli import parse as parse_cli
 from wspx.driver.loop import Hooks, Runner, RunnerConfig, RunResult, ToolReply
 from wspx.driver.providers import Provider, make_provider
 from wspx.integrations import skill_text
@@ -157,14 +158,24 @@ def run_from_env(
         runner_id=env.get("WSPX_RUNNER_ID", ""),
         transport=transport,
     )
+    deny = frozenset(t for t in env.get("WSPX_TOOLS_DENY", "").split(",") if t)
+    previous = env.get("WSPX_PREVIOUS_REPORT", "")
+    cli = parse_cli(env["WSPX_DRIVER"]) if provider is None else None
+    if cli is not None:
+        return _run_cli(cli, env, hooks, deny, previous)
     if provider is None:
         provider = make_provider(
             env["WSPX_DRIVER"], gateway=env["WSPX_GATEWAY_URL"], token=env["WSPX_LLM_TOKEN"]
         )
-    deny = frozenset(t for t in env.get("WSPX_TOOLS_DENY", "").split(",") if t)
+    task = env.get("WSPX_TASK", "")
+    if previous:
+        task += (
+            "\n\nThis session continues an earlier run: its commits, evals and traces are here "
+            f"(vcs log, test). The earlier run's final report:\n\n{previous}"
+        )
     config = RunnerConfig(
         system=skill_text(),
-        task=env.get("WSPX_TASK", ""),
+        task=task,
         effort=env.get("WSPX_EFFORT", "high"),
         deny=deny,
         attachments=json.loads(env.get("WSPX_ATTACHMENTS") or "[]"),
@@ -172,6 +183,57 @@ def run_from_env(
         extra_tools=json.loads(env.get("WSPX_EXTRA_TOOLS") or "[]"),
     )
     return Runner(provider, hooks.hooks(), config).run()
+
+
+def _run_cli(
+    cli: tuple[str, str],
+    env: Mapping[str, str],
+    hooks: ControlHooks,
+    deny: frozenset[str],
+    previous: str,
+) -> RunResult:
+    from wspx.driver.cli import CliConfig, CliDriver, tool_reference
+    from wspx.tools import mcp_tools
+
+    kind, model = cli
+    extra = json.loads(env.get("WSPX_EXTRA_TOOLS") or "[]")
+    tools = [t for t in mcp_tools() if t["name"] not in deny] + [
+        {
+            "name": t["name"],
+            "description": t.get("description", ""),
+            "inputSchema": t.get("parameters") or {},
+        }
+        for t in extra
+        if t["name"] not in deny
+    ]
+    deadline = float(env["WSPX_DEADLINE"]) if env.get("WSPX_DEADLINE") else None
+    config = CliConfig(
+        kind=kind,
+        model=model,
+        system=skill_text() + DRIVER_NOTES.get(kind, ""),
+        task=env.get("WSPX_TASK", ""),
+        control_url=env["WSPX_CONTROL_URL"],
+        gateway_url=env.get("WSPX_GATEWAY_URL", ""),
+        runner_token=env["WSPX_RUNNER_TOKEN"],
+        llm_token=env["WSPX_LLM_TOKEN"],
+        session=env["WSPX_SESSION"],
+        effort=env.get("WSPX_EFFORT", "high"),
+        deny=deny,
+        deadline=deadline,
+        previous_report=previous,
+        tool_reference=tool_reference(tools) if kind == "codex" else "",
+    )
+    return CliDriver(config, hooks.hooks()).run()
+
+
+DRIVER_NOTES = {
+    "claude-code": "\n\nCall wspx's tools directly, as `mcp__wspx__<name>`; one lab call at a "
+    "time (the lab runs one call at a time). Long calls block; use `jobs` for long runs.",
+    "codex": "\n\nCall wspx's tools from `exec` as `tools.mcp__wspx__<name>({...})` (the tool "
+    "reference below lists their arguments); one lab call at a time.",
+    "gemini-cli": "\n\nCall wspx's tools (from the wspx MCP server) one at a time: the lab runs "
+    "one call at a time.",
+}
 
 
 def main() -> None:
