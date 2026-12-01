@@ -17,12 +17,14 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import fields
+from pathlib import Path
 from typing import Any
 
 from wspx.auth import mint
 from wspx.control.backend import Backend, LabHandle, RunnerHandle, SessionRecord
 from wspx.control.extra_tools import Extra, Remote, project_tools
 from wspx.control.gateway_client import GatewayAdmin
+from wspx.control.grading import Grading
 from wspx.control.tracedb import TraceDB
 from wspx.errors import LabCancelled, LabUnavailable, WspxError
 from wspx.store import Store, short
@@ -33,7 +35,11 @@ from wspx.tools.schemas import JOB_TOOLS
 
 LEASE_S = 300.0
 MISSED_HEARTBEATS = 3
-"""Consecutive failed heartbeats before a lab is given up on (and terminated)."""
+"""Consecutive failed heartbeats before an idle lab is given up on (and terminated)."""
+MISSED_BUSY = 8
+"""The same while a call or job runs in it: a lab busy with an eval can answer late, and its
+lease (``LEASE_S``) keeps it alive that long anyway. Seen live: a lab was given up on
+mid-eval after three late answers."""
 RECENT_CALL_S = 120.0
 STORE_SERVED = frozenset({"arch"})
 _CODE_RE = re.compile(r"\b([EW]\d{3})\b")
@@ -65,8 +71,12 @@ class SessionManager:
         secret: str = "",
         control_url: str = "",
         gateway_url: str = "",
+        private: Path | None = None,
     ) -> None:
         self.store = store
+        self.private = Path(private) if private is not None else Path(store.root) / ".private"
+        """The control plane's own folder: no lab mounts it."""
+        self.grading = Grading(self.private, gateway_url=gateway_url, secret=secret)
         self.trace = trace
         self.backend = backend
         self.gateway = gateway
@@ -90,6 +100,10 @@ class SessionManager:
         self._lab_gen: dict[str, int] = defaultdict(int)
         self._inflight: dict[str, threading.Event] = {}
         """Driver calls running now, by call id: a restarted runner re-sending one waits for it."""
+        self._call_session: dict[str, str] = {}
+        self._expect: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+        """Tool uses a CLI driver's turns announced, waiting for their MCP calls."""
+        self._hook_turns: dict[str, int] = defaultdict(int)
         self._missed: dict[str, int] = defaultdict(int)
         self._epoch: dict[str, int] = defaultdict(int)
         """State-changing tool calls so far, per session: part of a repeated call's key."""
@@ -137,7 +151,15 @@ class SessionManager:
         attachments: list[dict[str, Any]] | None = None,
         tools: list[dict[str, Any]] | None = None,
         mcp: list[dict[str, Any]] | None = None,
+        name: str = "",
+        experiment: str = "",
+        tags: list[str] | None = None,
+        parent: str | None = None,
+        start: str | None = None,
+        hours: float | None = None,
     ) -> SessionRecord:
+        """A new session; ``parent`` and ``start`` fork it from another session's commit.
+        ``hours``: the driver's wall-clock time (it is resumed until then)."""
         if self.halted:
             raise WspxError("wspx is halted; `wspx resume` first")
         project_tools(tools or [])  # names are checked before anything is created
@@ -173,7 +195,23 @@ class SessionManager:
             cpu=cpu,
             memory=memory,
             packages=_packages(packages or []),
+            name=_label(name, "name"),
+            experiment=_label(experiment, "experiment"),
+            tags=_tags(tags or []),
+            parent=parent,
         )
+        if snapshot:
+            record.snapshots.append({"snapshot": snapshot, "time": record.created})
+        if hours is not None:
+            if hours <= 0:
+                raise WspxError("hours must be positive")
+            record.extra["deadline"] = record.created + hours * 3600
+        if driver:
+            record.runs.append({"started": record.created, "driver": driver, "from": "start"})
+        if start is not None:
+            self._start_at(
+                record, start, fingerprint=self.get(parent).fingerprint if parent else None
+            )
         self.records[sid] = record
         if attachments:
             self.allow(record, attachments)
@@ -201,6 +239,195 @@ class SessionManager:
         self.touch(sid)
         threading.Thread(target=self._prewarm, args=(sid,), daemon=True).start()
         return record
+
+    def update(self, sid: str, changes: dict[str, Any]) -> SessionRecord:
+        """Rename a session, or set its experiment or tags."""
+        record = self.get(sid)
+        unknown = set(changes) - {"name", "experiment", "tags"}
+        if unknown:
+            raise WspxError(f"a session's {sorted(unknown)[0]} cannot be changed")
+        if "name" in changes:
+            record.name = _label(str(changes["name"] or ""), "name")
+        if "experiment" in changes:
+            record.experiment = _label(str(changes["experiment"] or ""), "experiment")
+        if "tags" in changes:
+            record.tags = _tags(list(changes["tags"] or []))
+        self._save(record)
+        self.trace.event(sid, "session", {"status": "updated", **changes})
+        return record
+
+    def continue_(
+        self,
+        sid: str,
+        *,
+        start: str | None = None,
+        hours: float | None = None,
+        driver: str | None = None,
+        snapshot: str | None = None,
+        task: str | None = None,
+    ) -> SessionRecord:
+        """Keep going in the same session: its commits, evals and traces stay one timeline.
+
+        ``hours`` raises its GPU time cap by that much; ``snapshot`` refreshes its project
+        files (each version is kept); ``start`` moves it to a commit (on a branch of its own,
+        staged patches dropped); ``driver`` changes who drives. The driver restarts with the
+        previous run's final report."""
+        if self.halted:
+            raise WspxError("wspx is halted; `wspx resume` first")
+        record = self.get(sid)
+        if snapshot is not None and not self.store.objects.has(snapshot):
+            raise WspxError(f"project snapshot {snapshot[:12]} was not uploaded")
+        with self._lock:
+            runner = self.runners.pop(sid, None)
+        if runner is not None and runner.alive():
+            self.command(sid, "stop", source="wspx")
+            runner.stop()
+        report = self._last_report(sid)
+        restart_lab = False
+        if hours is not None:
+            if hours <= 0:
+                raise WspxError("hours must be positive")
+            used = record.lab_used(time.time())
+            record.max_lab_s = max(record.max_lab_s or used, used) + hours * 3600
+            record.extra["deadline"] = time.time() + hours * 3600
+        if snapshot is not None and snapshot != record.snapshot:
+            record.snapshot = snapshot
+            record.snapshots.append({"snapshot": snapshot, "time": time.time()})
+            restart_lab = True
+        if start is not None:
+            restart_lab = True
+        if restart_lab:
+            self.stop_lab(sid, "continued with new files or at another commit")
+        if start is not None:
+            self._start_at(record, start, fingerprint=record.fingerprint, drop_staged=True)
+        if driver:
+            record.driver = driver
+        if task:
+            record.task = task
+        if report:
+            record.extra["previous_report"] = report
+        record.status, record.reason = "idle", ""
+        record.runs.append(
+            {
+                "started": time.time(),
+                "driver": record.driver,
+                "from": start or "HEAD",
+                "hours": hours,
+            }
+        )
+        self._save(record)
+        self.trace.event(
+            sid,
+            "session",
+            {
+                "status": "continued",
+                "from": start or "HEAD",
+                "hours": hours,
+                "driver": record.driver,
+                "snapshot": snapshot,
+            },
+        )
+        if record.driver:
+            self.start_driver(sid)
+        return record
+
+    def fork(
+        self,
+        sid: str,
+        *,
+        start: str = "HEAD",
+        name: str = "",
+        driver: str | None = None,
+        task: str | None = None,
+    ) -> SessionRecord:
+        """A child session on a new branch at ``start``, one of this session's commits."""
+        parent = self.get(sid)
+        oid = self._resolve(parent, start)
+        child = self.create(
+            model=parent.model,
+            driver=driver if driver is not None else parent.driver,
+            task=task if task is not None else parent.task,
+            gpu=parent.gpu,
+            revision=parent.revision,
+            dtype=parent.dtype,
+            trust_remote_code=parent.trust_remote_code,
+            engine=parent.engine,
+            driver_images=parent.driver_images,
+            cpu=parent.cpu,
+            memory=parent.memory,
+            packages=parent.packages,
+            grace_s=parent.grace_s,
+            keep_warm=parent.keep_warm,
+            project=parent.project,
+            snapshot=parent.snapshot,
+            tools_deny=parent.tools_deny,
+            max_lab_s=parent.max_lab_s,
+            tools=parent.extra.get("project_tools"),
+            mcp=parent.extra.get("mcp"),
+            name=name or (f"{parent.name} fork" if parent.name else ""),
+            experiment=parent.experiment,
+            tags=parent.tags,
+            parent=sid,
+            start=oid,
+        )
+        self.trace.event(sid, "session", {"status": "forked", "child": child.id, "from": oid})
+        return child
+
+    def _resolve(self, record: SessionRecord, rev: str) -> str:
+        from wspx.vcs import Repo
+
+        if not record.fingerprint:
+            raise WspxError(f"{record.id} has no model loaded yet: start its lab first")
+        oid = Repo(self.store, record.fingerprint).resolve(rev, record.id)
+        if not oid:
+            raise WspxError(f"{rev}: no such commit in {record.id}")
+        return oid
+
+    def _start_at(
+        self,
+        record: SessionRecord,
+        rev: str,
+        *,
+        fingerprint: str | None,
+        drop_staged: bool = False,
+    ) -> None:
+        """Point the session at a commit, on a branch of its own named after it."""
+        from wspx.vcs import Repo
+
+        if not fingerprint:
+            raise WspxError("that session has no model loaded yet: start its lab first")
+        repo = Repo(self.store, fingerprint)
+        source = record.parent if record.parent and record.parent != record.id else record.id
+        oid = repo.resolve(rev, source) if not re.fullmatch(r"[0-9a-f]{64}", rev) else rev
+        if not oid:
+            raise WspxError(f"{rev}: no such commit")
+        branch, k = record.id, 1
+        while self.store.refs.exists(f"heads/{branch}"):
+            k += 1
+            branch = f"{record.id}-{k}"
+        repo.create_branch(branch, oid)
+        repo.init_session(record.id, branch)
+        record.branch = branch
+        record.fingerprint = fingerprint
+        if drop_staged:
+            raw = self.store.read_file(f"sessions/{record.id}/state.json")
+            if raw is not None:
+                state = json.loads(raw)
+                state["staged"] = []
+                self.store.write_file(
+                    f"sessions/{record.id}/state.json", json.dumps(state).encode()
+                )
+
+    def _last_report(self, sid: str) -> str:
+        """The driver's last words: its final report, for the run that continues it."""
+        record = self.get(sid)
+        if record.extra.get("final_report"):
+            return str(record.extra["final_report"])
+        for row in reversed(self.trace.events(sid, 0, limit=None)):
+            payload = row.get("payload") or {}
+            if row.get("kind") == "turn" and payload.get("text"):
+                return str(payload["text"])
+        return ""
 
     def get(self, sid: str) -> SessionRecord:
         if sid not in self.records:
@@ -245,7 +472,10 @@ class SessionManager:
             ),
             # a cloud runner restarted on this same input resumes from its checkpoint
             "WSPX_RUNNER_ID": "r_" + secrets.token_hex(6),
+            "WSPX_PREVIOUS_REPORT": str(record.extra.get("previous_report") or "")[:40_000],
         }
+        if record.extra.get("deadline"):
+            env["WSPX_DEADLINE"] = str(record.extra["deadline"])
         with self._lock:
             runner = self.runners.get(sid)
             if runner is not None and runner.alive():
@@ -388,9 +618,17 @@ class SessionManager:
             if earlier is not None:
                 return earlier
         call_id = call_id or "c_" + secrets.token_hex(5)
+        use_id = None
+        if turn is None and source in ("driver", "mcp"):
+            turn, use_id = self._claim(sid, name, args)
+        if use_id:
+            context = {**(context or {}), "use_id": use_id}
+        self._call_session[call_id] = sid
+        self._inflight.setdefault(call_id, threading.Event())
         try:
             return self._run_tool(record, name, args, call_id, source, turn, context)
         finally:
+            self._call_session.pop(call_id, None)
             done = self._inflight.pop(call_id, None)
             if done is not None:
                 done.set()
@@ -446,6 +684,18 @@ class SessionManager:
                 if name == "jobs":
                     result = self._jobs(record, args, call_id, ctx)
                     note = ""
+                elif name == "export" and hasattr(self.backend, "export"):
+                    # outside the lab, which has no network and loses its folder when it stops
+                    result = self.export(
+                        sid,
+                        kind=str(args.get("kind") or "patch"),
+                        name=str(args.get("path") or ""),
+                        rev="HEAD",
+                        max_rank=int(args.get("max_rank") or 64),
+                        base_model=args.get("base_model"),
+                        source=source,
+                    )
+                    note = ""
                 elif tool is not None and tool.kind == "mcp":
                     result = self._remote(record, tool, args)
                     note = ""
@@ -468,12 +718,19 @@ class SessionManager:
                 if result.get("attachments"):  # replayed into the store with the journal
                     self.allow(record, result["attachments"])
                     self._save(record)
+                self._settle(record, result)
+                if name == "test":
+                    self._note_scores(record, result)
             if note:
                 note = note.format(time.time() - started)
         latency = time.time() - started
         # The open model's exchanges are the user's record only: they include held-out and
         # blind suite items, so they never go back to the caller.
         model_io = result.pop("model_io", None)
+        full = model_io.pop("full", None) if model_io else None
+        if full:  # every exchange in full, where only the user reads it
+            self.grading.keep_model_io(call_id, full)
+            model_io["kept"] = len(full)
         if source == "driver" and record.max_lab_s is not None:
             left = max(0.0, record.max_lab_s - record.lab_used(time.time()))
             note = (note + " · " if note else "") + (
@@ -483,7 +740,15 @@ class SessionManager:
         result["call_id"] = call_id
         result["summary"] += self._observe(sid, name, args, result, source, turn)
         self.trace.tool_call(
-            sid, call_id, name, args, result, turn=turn, latency=latency, source=source
+            sid,
+            call_id,
+            name,
+            args,
+            result,
+            turn=turn,
+            latency=latency,
+            source=source,
+            use_id=(context or {}).get("use_id"),
         )
         if model_io and (model_io.get("records") or model_io.get("omitted")):
             self.trace.event(
@@ -493,6 +758,115 @@ class SessionManager:
                 source="open_model",
             )
         return result
+
+    def export(
+        self,
+        sid: str,
+        *,
+        kind: str = "patch",
+        name: str = "",
+        rev: str = "HEAD",
+        hf_repo: str | None = None,
+        private: bool = True,
+        confirm: str | None = None,
+        max_rank: int = 64,
+        base_model: str | None = None,
+        source: str = "human",
+    ) -> dict[str, Any]:
+        """An export, run outside the lab, kept on the exports volume (``wspx export get``),
+        and pushed to the Hugging Face Hub when the user asks (private unless told
+        otherwise, and only with the repo name typed again to confirm it)."""
+        from wspx.cloud.exporter import check_name, check_repo
+
+        record = self.get(sid)
+        if not hasattr(self.backend, "export"):
+            raise WspxError("exports outside the lab need the cloud deployment")
+        if hf_repo is not None:
+            if source not in ("human", "user", "ui"):
+                raise WspxError(
+                    "only the user pushes to the Hugging Face Hub (`wspx export --hf-repo`)"
+                )
+            check_repo(hf_repo)
+            if confirm != hf_repo:
+                raise WspxError(f"confirm the push by giving the repo name again: {hf_repo}")
+        name = check_name(name or f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}")
+        params = {
+            "kind": kind,
+            "name": name,
+            "rev": rev,
+            "hf_repo": hf_repo,
+            "private": private,
+            "max_rank": max_rank,
+            "base_model": base_model,
+        }
+        self.trace.event(sid, "export", {"status": "started", **params}, source=source)
+        try:
+            info: dict[str, Any] = self.backend.export(record, params)
+        except Exception as exc:
+            self.trace.event(
+                sid, "export", {"status": "failed", "name": name, "error": str(exc)[:500]}
+            )
+            return {"summary": f"export: {exc}", "ok": False, "handles": [], "data": {}}
+        record.extra.setdefault("exports", []).append(
+            {k: info.get(k) for k in ("name", "kind", "rev", "path", "bytes", "files", "hf")}
+            | {"time": time.time()}
+        )
+        self._save(record)
+        self.trace.event(
+            sid, "export", {"status": "done", **{k: v for k, v in info.items() if k != "files"}}
+        )
+        mb = (info.get("bytes") or 0) / 2**20
+        text = (
+            f"{info.get('summary', '')}\nkept as export {name} ({len(info.get('files') or [])} "
+            f"file(s), {mb:.1f} MB); the user downloads it with `wspx export get {sid} {name}`"
+        )
+        if info.get("hf"):
+            text += f"\npushed to {info['hf']['url']} ({'private' if info['hf']['private'] else 'public'})"
+        return {"summary": text, "ok": True, "handles": [], "data": info}
+
+    def _note_scores(self, record: SessionRecord, result: dict[str, Any]) -> None:
+        """Each suite's last and best pass rate, for the session list."""
+        scores = record.extra.setdefault("scores", {})
+        for run in (result.get("data") or {}).get("runs") or []:
+            n = run.get("n") or 0
+            if not n or run.get("pending"):
+                continue
+            rate = float(run.get("passed", 0)) / n
+            row = scores.setdefault(str(run.get("suite")), {"best": rate})
+            row["last"] = rate
+            row["best"] = max(float(row.get("best", rate)), rate)
+        self._save(record)
+
+    def _settle(self, record: SessionRecord, result: dict[str, Any]) -> None:
+        """Grade what the lab could not (external labels, LLM judges) before anyone sees it."""
+        if not (result.get("data") or {}).get("settle"):
+            return
+        try:
+            self.grading.settle(record.id, record.driver, result)
+        except WspxError as exc:
+            (result.get("data") or {}).pop("settle", None)
+            result["summary"] = (result.get("summary") or "") + f"\n  ! grading failed: {exc}"
+
+    def ingest_hook(self, sid: str, client: str, payload: dict[str, Any]) -> list[str]:
+        """A local agent's hook (``wspx connect``) as trace events: the user's prompt as a
+        message, the agent's messages and tool calls as turns."""
+        from wspx.driver.streams import hook_events
+
+        if sid not in self.records:
+            return []
+        kinds = []
+        for event in hook_events(client, payload, self._hook_turns[sid] + 1):
+            if event["type"] == "turn":
+                self._hook_turns[sid] = max(self._hook_turns[sid], int(event["turn"]))
+                event["provider"] = event.get("provider") or client
+                self._link_turn(sid, event)
+                self.trace.turn(sid, event)
+            elif event["type"] == "command":
+                self.trace.event(
+                    sid, "command", {"type": event["kind"], "text": event["text"]}, source=client
+                )
+            kinds.append(event["type"])
+        return kinds
 
     def _store_served(
         self, record: SessionRecord, name: str, args: dict[str, Any]
@@ -692,13 +1066,40 @@ class SessionManager:
                 self._persist(record.id, result)
                 handle.job("POST", f"/jobs/{jid}/ack")
                 result.pop("journal", None)
-                result.pop("model_io", None)
+                model_io = result.pop("model_io", None) or {}
+                if model_io.get("full"):
+                    self.grading.keep_model_io(jid, model_io["full"])
                 if result.get("attachments"):
                     self.allow(record, result["attachments"])
+                self._settle(record, result)
                 j["result"] = {
                     k: result.get(k) for k in ("summary", "ok", "handles", "data", "attachments")
                 }
         self._save(record)
+
+    def _busy(self, sid: str) -> bool:
+        """A tool call of this session's is running in its lab now."""
+        return any(self._call_session.get(c) == sid for c in self._inflight)
+
+    def _tell_lost(self, record: SessionRecord, why: str) -> None:
+        """A lost lab fails its jobs cleanly and the driver hears of it: its next call starts
+        a new lab from HEAD (staged patches and handles come back with the session's state)."""
+        jobs = record.extra.get("jobs", {})
+        lost = [
+            jid
+            for jid, j in jobs.items()
+            if "result" not in j and j["status"] in ("queued", "running")
+        ]
+        for jid in lost:
+            jobs[jid]["status"] = "lost (the lab was lost before it finished)"
+        self._save(record)
+        if record.driver and record.status == "running":
+            text = (
+                f"wspx: the lab was {why}. Calls that were running failed"
+                + (f", and job(s) {', '.join(lost)} were lost: start them again" if lost else "")
+                + ". Your next call starts a new lab at HEAD with your staged patches and handles."
+            )
+            self.command(record.id, "inject", text, source="wspx")
 
     def _job_states(self, record: SessionRecord, states: dict[str, str]) -> None:
         """Job states from a heartbeat, so a job that finished unwatched lets its lab go idle."""
@@ -897,13 +1298,52 @@ class SessionManager:
             self.stop_lab(s, "killed")
         return len(targets)
 
+    def _claim(self, sid: str, name: str, args: dict[str, Any]) -> tuple[int | None, str | None]:
+        """The announced tool use this call answers: its turn and the driver's own id."""
+        key = _call_key(name, args)
+        pending = self._expect[sid]
+        for i, want in enumerate(pending):
+            if want["key"] == key:
+                del pending[i]
+                return int(want["turn"]), want["use_id"]
+        return None, None
+
+    def _link_turn(self, sid: str, event: dict[str, Any]) -> None:
+        """Tie a CLI driver's turn to the MCP calls it made: calls already run get the turn
+        (and the turn their call ids); the rest are expected."""
+        uses = event.get("tool_calls") or []
+        if not uses or event.get("_linked"):
+            return
+        waiting = self.trace.unlinked(sid, time.time() - 3600)
+        for use in uses:
+            key = _call_key(str(use.get("name", "")), use.get("args") or {})
+            match = next((w for w in waiting if _call_key(w["tool"], w["args"]) == key), None)
+            if match is not None:
+                waiting.remove(match)
+                self.trace.link(match["call_id"], int(event.get("turn") or 0))
+                use["call_id"] = match["call_id"]
+                continue
+            self._expect[sid].append(
+                {"turn": event.get("turn"), "use_id": use.get("id"), "key": key}
+            )
+        while len(self._expect[sid]) > 256:
+            self._expect[sid].popleft()
+
     def runner_event(self, sid: str, event: dict[str, Any]) -> None:
         self.touch(sid)
         kind = event.get("type")
         if kind == "turn":
+            if str(event.get("provider", "")).split(":")[0] in (
+                "claude-code",
+                "codex",
+                "gemini-cli",
+            ):
+                self._link_turn(sid, event)
             self.trace.turn(sid, event)
         elif kind == "end":
             record = self.get(sid)
+            if event.get("text"):
+                record.extra["final_report"] = str(event["text"])[:40_000]
             record.status = {
                 "done": "done",
                 "stopped": "stopped",
@@ -957,11 +1397,36 @@ class SessionManager:
                 self._missed.pop(sid, None)
             except Exception as exc:
                 self._missed[sid] += 1
-                if self._missed[sid] < MISSED_HEARTBEATS:
+                busy = self._busy(sid) or self._running_jobs(record)
+                allowed = MISSED_BUSY if busy else MISSED_HEARTBEATS
+                if self._missed[sid] < allowed:
                     continue  # a slow answer is not a lost lab; its lease still has time
                 self._missed.pop(sid, None)
                 # terminate it rather than forget it, or it keeps its GPU until the lease lapses
-                self.stop_lab(sid, f"lost: no heartbeat answered {MISSED_HEARTBEATS} times ({exc})")
+                why = f"lost: no heartbeat answered {allowed} times ({exc})"
+                self.stop_lab(sid, why)
+                self._tell_lost(record, why)
+
+
+def _call_key(name: str, args: Any) -> str:
+    from wspx.driver.streams import tool_name
+
+    return json.dumps([tool_name(name), args or {}], sort_keys=True, default=str)
+
+
+def _label(text: str, what: str) -> str:
+    text = " ".join(text.split())
+    if len(text) > 120:
+        raise WspxError(f"a session {what} is at most 120 characters")
+    return text
+
+
+def _tags(tags: list[str]) -> list[str]:
+    out = sorted({str(t).strip() for t in tags if str(t).strip()})
+    for t in out:
+        if not re.fullmatch(r"[\w.:/+-]{1,48}", t):
+            raise WspxError(f"tag {t!r}: letters, digits and . : / + - only, at most 48")
+    return out
 
 
 def _minutes(seconds: float) -> str:

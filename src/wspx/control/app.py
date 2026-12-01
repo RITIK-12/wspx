@@ -11,6 +11,7 @@ Who may call what:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -67,10 +68,22 @@ class ControlSettings:
     gateway_admin_token: str = ""
     public_url: str = ""
     tick_seconds: float = 30.0
+    private_root: str = ""
+    """The control plane's own folder (trace, labels, graded runs, the open model's full
+    records), which no lab mounts. Default: a folder beside the store."""
+
+    @property
+    def private(self) -> Path:
+        if self.private_root:
+            return Path(self.private_root)
+        store = Path(self.store_root)
+        return store.parent / f"{store.name}-private"
 
     @classmethod
     def from_env(cls) -> ControlSettings:
         return cls(
+            private_root=os.environ.get("WSPX_PRIVATE")
+            or ("/private" if Path("/private").is_dir() else ""),
             store_root=os.environ.get("WSPX_STORE", "/store"),
             api_token=os.environ["WSPX_API_TOKEN"],
             secret=os.environ["WSPX_GATEWAY_SECRET"],
@@ -100,6 +113,10 @@ class NewSession(BaseModel):
     snapshot: str | None = Field(None, pattern=r"^sha256:[0-9a-f]{64}$")
     tools_deny: list[str] = Field(default_factory=list)
     max_lab_s: float | None = Field(None, gt=0)
+    name: str = ""
+    experiment: str = ""
+    tags: list[str] = Field(default_factory=list, max_length=32)
+    hours: float | None = Field(None, gt=0, description="The driver's wall-clock time.")
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     """Images and files for the task, from ``POST /api/attachments``."""
     tools: list[dict[str, Any]] = Field(default_factory=list)
@@ -123,7 +140,8 @@ def create_app(
     start_ticker: bool = True,
 ) -> FastAPI:
     store = Store(settings.store_root)
-    trace = TraceDB(Path(settings.store_root) / "trace.db")
+    private = settings.private
+    trace = TraceDB(_trace_path(Path(settings.store_root), private))
     media_cache = MediaCache()
     if gateway is None and settings.gateway_url and settings.gateway_admin_token:
         gateway = GatewayAdmin(settings.gateway_url, settings.gateway_admin_token)
@@ -135,6 +153,7 @@ def create_app(
         secret=settings.secret,
         control_url=settings.public_url,
         gateway_url=settings.gateway_url,
+        private=private,
     )
 
     def bearer(request: Request) -> str | None:
@@ -175,7 +194,11 @@ def create_app(
     def mcp_fetch(session: str, oid: str) -> tuple[bytes, str]:
         return manager.attachment(session, oid)
 
-    def mcp_call(session: str | None, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def mcp_call(
+        session: str | None, name: str, args: dict[str, Any], meta: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        meta = meta or {}
+        source = "driver" if meta.get("source") == "driver" else "mcp"
         if session is None:
             running = [
                 r.id
@@ -189,13 +212,39 @@ def create_app(
                 }
             session = running[0]
         try:
-            return {**manager.tool(session, name, args, source="mcp"), "session": session}
+            context = {"request_meta": meta["request_meta"]} if meta.get("request_meta") else None
+            return {
+                **manager.tool(session, name, args, source=source, context=context),
+                "session": session,
+            }
         except WspxError as exc:
             return {"summary": str(exc), "ok": False}
 
+    def mcp_tools_for(session: str | None) -> list[dict[str, Any]]:
+        """What a session's driver is offered: wspx's tools without the denied ones, plus the
+        project's own tools and its allowed remote MCP tools."""
+        from wspx.tools import mcp_tools
+
+        if session is None or session not in manager.records:
+            return mcp_tools()
+        record = manager.records[session]
+        out = [t for t in mcp_tools() if t["name"] not in record.tools_deny]
+        for extra in manager.extra_tools(record).values():
+            offered = extra.offered()
+            if offered["name"] in record.tools_deny:
+                continue
+            out.append(
+                {
+                    "name": offered["name"],
+                    "description": offered.get("description", ""),
+                    "inputSchema": offered.get("parameters") or {"type": "object"},
+                }
+            )
+        return out
+
     from mcp.server.transport_security import TransportSecuritySettings
 
-    mcp_server = build_server(mcp_call, fetch=mcp_fetch)
+    mcp_server = build_server(mcp_call, fetch=mcp_fetch, tools_for=mcp_tools_for)
     mcp_inner = mcp_server.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,
@@ -207,12 +256,29 @@ def create_app(
         if scope["type"] == "http":
             headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
             auth = headers.get("authorization", "")
-            if not check_bearer(
-                settings.api_token, auth[7:] if auth.lower().startswith("bearer ") else None
-            ):
-                response = JSONResponse({"error": "user token required"}, status_code=401)
-                await response(scope, receive, send)
-                return
+            token = auth[7:] if auth.lower().startswith("bearer ") else None
+            trusted: list[tuple[bytes, bytes]] = []
+            if not check_bearer(settings.api_token, token):
+                # a session's own CLI driver: its runner token binds it to that session
+                try:
+                    claims = verify(settings.secret, token or "", scope="runner")
+                except TokenError:
+                    response = JSONResponse({"error": "token required"}, status_code=401)
+                    await response(scope, receive, send)
+                    return
+                trusted = [
+                    (b"x-wspx-session", claims.session.encode()),
+                    (b"x-wspx-source", b"driver"),
+                ]
+            kept = [
+                (k, v)
+                for k, v in scope.get("headers", [])
+                if k.lower() not in (b"x-wspx-source",)
+                and not (trusted and k.lower() == b"x-wspx-session")
+            ]
+            scope = {**scope, "headers": kept + trusted}
+            if trusted:  # a query parameter cannot move a runner to another session
+                scope["query_string"] = b""
         await mcp_inner(scope, receive, send)
 
     # ------------------------------------------------------------------ lifecycle
@@ -255,7 +321,16 @@ def create_app(
 
     @app.post("/api/sessions", dependencies=[Depends(user)])
     def new_session(body: NewSession) -> dict[str, Any]:
-        record = guarded(lambda: manager.create(**body.model_dump()))
+        data = body.model_dump()
+        hours = data.pop("hours", None)
+        record = guarded(lambda: manager.create(**data, hours=hours))
+        return record.to_dict()  # type: ignore[no-any-return]
+
+    @app.patch("/api/sessions/{sid}", dependencies=[Depends(user)])
+    async def update_session(sid: str, request: Request) -> dict[str, Any]:
+        """Rename a session, or set its experiment or tags."""
+        body = await request.json()
+        record = await offload(lambda: manager.update(sid, body))
         return record.to_dict()  # type: ignore[no-any-return]
 
     @app.post("/api/projects", dependencies=[Depends(user)])
@@ -378,23 +453,6 @@ def create_app(
     def workspace(sid: str, _caller: str = Depends(session_caller)) -> dict[str, Any]:
         return {"workspace": manager.workspace.get(sid, "")}
 
-    @app.post("/api/sessions/{sid}/{action}", dependencies=[Depends(user)])
-    async def control(sid: str, action: str, request: Request) -> dict[str, Any]:
-        body = await request.json() if await request.body() else {}
-        actions: dict[str, Callable[[], Any]] = {
-            "pause": lambda: manager.pause(sid, body.get("reason", "paused by user")),
-            "resume": lambda: manager.resume(sid),
-            "stop": lambda: manager.kill(sid),
-            "inject": lambda: manager.command(
-                sid, "inject", body.get("text", ""), attachments=body.get("attachments")
-            ),
-            "start": lambda: manager.start_driver(sid),
-        }
-        if action not in actions:
-            raise HTTPException(404, f"unknown action {action}")
-        await offload(actions[action])
-        return {"ok": True, "session": manager.get(sid).to_dict()}
-
     @app.get("/api/sessions/{sid}/timeline", dependencies=[Depends(user)])
     def timeline(sid: str, since: int = 0) -> dict[str, Any]:
         return {"events": trace.events(sid, since)}
@@ -440,12 +498,86 @@ def create_app(
         return views.architecture(store, _fp(sid))
 
     @app.get("/api/sessions/{sid}/commits", dependencies=[Depends(user)])
-    def commits(sid: str) -> dict[str, Any]:
-        return views.commits(store, _fp(sid), sid)
+    def commits(sid: str, all: bool = False) -> dict[str, Any]:
+        return views.commits(store, _fp(sid), sid, mine_only=not all)
 
     @app.get("/api/sessions/{sid}/runs", dependencies=[Depends(user)])
     def runs(sid: str) -> dict[str, Any]:
-        return views.runs(store, _fp(sid), sid)
+        return views.runs(store, _fp(sid), sid, grading=manager.grading)
+
+    @app.post("/api/sessions/{sid}/runs", dependencies=[Depends(user)])
+    async def post_run(sid: str, request: Request) -> dict[str, Any]:
+        """Results from a scorer outside wspx, in the run shape (suite, tree, checks): they
+        show in the Evals tab next to the lab's own."""
+        guarded(lambda: manager.get(sid))
+        body = await request.json()
+        out: dict[str, Any] = await offload(lambda: manager.grading.post_run(sid, body))
+        manager.trace.event(sid, "eval", {"posted": out, "suite": body.get("suite")})
+        return out
+
+    @app.post("/api/sessions/{sid}/exports", dependencies=[Depends(user)])
+    async def start_export(sid: str, request: Request) -> dict[str, Any]:
+        """An export by the user: outside the lab, kept on the exports volume, and pushed to
+        the Hub when ``hf_repo`` is given with ``confirm`` (the repo name again)."""
+        body = await request.json() if await request.body() else {}
+        allowed = {"kind", "name", "rev", "hf_repo", "private", "confirm", "max_rank", "base_model"}
+        unknown = set(body) - allowed
+        if unknown:
+            raise HTTPException(400, f"unknown export option {sorted(unknown)[0]}")
+        out: dict[str, Any] = await offload(lambda: manager.export(sid, **body, source="human"))
+        return out
+
+    @app.get("/api/sessions/{sid}/exports", dependencies=[Depends(user)])
+    def list_exports(sid: str) -> dict[str, Any]:
+        return {"exports": guarded(lambda: manager.get(sid)).extra.get("exports", [])}
+
+    @app.get("/api/exports/{sid}/{name}/{file:path}", dependencies=[Depends(user)])
+    def export_file(sid: str, name: str, file: str) -> StreamingResponse:
+        """An exported file, streamed from the exports volume (never as an attachment)."""
+        record = guarded(lambda: manager.get(sid))
+        known = {e.get("name"): e for e in record.extra.get("exports", [])}
+        if name not in known or file not in (known[name].get("files") or []):
+            raise HTTPException(404, "no such export file")
+        reader = getattr(manager.backend, "export_file", None)
+        if reader is None:
+            raise HTTPException(404, "exports live with the cloud deployment")
+        return StreamingResponse(
+            reader(f"{sid}/{name}/{file}"), media_type="application/octet-stream"
+        )
+
+    @app.get("/api/labels", dependencies=[Depends(user)])
+    def list_labels() -> dict[str, Any]:
+        return {"labels": manager.grading.list_labels()}
+
+    @app.put("/api/labels/{suite}", dependencies=[Depends(user)])
+    async def set_labels(suite: str, request: Request) -> dict[str, Any]:
+        """A suite's labels, kept here and never in a lab: JSON (a list of {id, label} or
+        one {id: label} object) or JSONL."""
+        raw = (await request.body()).decode()
+        try:
+            text = raw.strip()
+            rows: Any = (
+                json.loads(text)
+                if text[:1] in "[{" and "\n{" not in text
+                else [json.loads(line) for line in text.splitlines() if line.strip()]
+            )
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, f"labels: not JSON or JSONL ({exc})") from None
+        n = guarded(lambda: manager.grading.set_labels(suite, rows))
+        return {"suite": suite, "items": n}
+
+    @app.delete("/api/labels/{suite}", dependencies=[Depends(user)])
+    def delete_labels(suite: str) -> dict[str, Any]:
+        return {"deleted": guarded(lambda: manager.grading.delete_labels(suite))}
+
+    @app.get("/api/calls/{call_id}/model_io", dependencies=[Depends(user)])
+    def call_model_io(call_id: str) -> dict[str, Any]:
+        """Every exchange the open model had in a call, in full (the trace shows them
+        shortened)."""
+        found = manager.grading.model_io(call_id)
+        if found is None:
+            raise HTTPException(404, "no records kept for that call")
+        return {"records": found}
 
     @app.get("/api/sessions/{sid}/export", dependencies=[Depends(user)])
     def export_session(sid: str) -> dict[str, Any]:
@@ -498,6 +630,43 @@ def create_app(
     @app.get("/api/objects/{oid}", dependencies=[Depends(user)])
     def json_object(oid: str) -> Any:
         return guarded(lambda: views.json_object(store, oid))
+
+    # registered after the session routes above, which it would otherwise shadow
+    @app.post("/api/sessions/{sid}/{action}", dependencies=[Depends(user)])
+    async def control(sid: str, action: str, request: Request) -> dict[str, Any]:
+        body = await request.json() if await request.body() else {}
+        actions: dict[str, Callable[[], Any]] = {
+            "pause": lambda: manager.pause(sid, body.get("reason", "paused by user")),
+            "resume": lambda: manager.resume(sid),
+            "stop": lambda: manager.kill(sid),
+            "inject": lambda: manager.command(
+                sid, "inject", body.get("text", ""), attachments=body.get("attachments")
+            ),
+            "start": lambda: manager.start_driver(sid),
+            "continue": lambda: manager.continue_(
+                sid,
+                start=body.get("from"),
+                hours=body.get("hours"),
+                driver=body.get("driver"),
+                snapshot=body.get("snapshot"),
+                task=body.get("task"),
+            ),
+        }
+        if action == "fork":
+            child = await offload(
+                lambda: manager.fork(
+                    sid,
+                    start=body.get("from") or "HEAD",
+                    name=body.get("name") or "",
+                    driver=body.get("driver"),
+                    task=body.get("task"),
+                )
+            )
+            return {"ok": True, "session": child.to_dict()}
+        if action not in actions:
+            raise HTTPException(404, f"unknown action {action}")
+        await offload(actions[action])
+        return {"ok": True, "session": manager.get(sid).to_dict()}
 
     # ------------------------------------------------------------------ spend and safety
 
@@ -592,7 +761,8 @@ def create_app(
             },
             source=client,
         )
-        return {"ok": True, "joined": joined.group(1) if joined else None}
+        translated = await offload(lambda: manager.ingest_hook(sid, client, payload))
+        return {"ok": True, "joined": joined.group(1) if joined else None, "events": translated}
 
     # ------------------------------------------------------------------ UI
 
@@ -625,6 +795,31 @@ def create_app(
 
     app.state.started = time.time()
     return app
+
+
+def _trace_path(store_root: Path, private: Path) -> Path:
+    """The trace database, in the control plane's private folder. One kept in the store
+    (wspx before 0.3) is moved there: labs mount the store, and the trace holds held-out
+    items and the open model's answers to them."""
+    new = private / "trace.db"
+    old = store_root / "trace.db"
+    if old.is_file() and not new.exists():
+        new.parent.mkdir(parents=True, exist_ok=True)
+        import shutil
+        import sqlite3
+
+        src = sqlite3.connect(str(old))
+        dst = sqlite3.connect(str(new))
+        with dst:
+            src.backup(dst)
+        src.close()
+        dst.close()
+        for suffix in ("", "-wal", "-shm"):
+            with contextlib.suppress(OSError):
+                Path(f"{old}{suffix}").unlink()
+        with contextlib.suppress(Exception):
+            shutil.rmtree(store_root / "trace.db.lock", ignore_errors=True)
+    return new
 
 
 def create_app_from_env() -> FastAPI:

@@ -9,6 +9,12 @@ ENVIRONMENT = "wspx"
 MODELS_VOLUME = "wspx-models"
 STORE_VOLUME = "wspx-store"
 LEDGER_VOLUME = "wspx-ledger"
+PRIVATE_VOLUME = "wspx-private"
+"""The control plane's own folder: the trace database, suite labels kept outside the
+project, graded runs, the open model's full records and exports. Mounted in the control
+plane only, never in a lab (which mounts the store), so no lab script can read it."""
+EXPORTS_VOLUME = "wspx-exports"
+"""Exports written by the export function, read back by ``wspx export get``."""
 CONTROL_SECRET = "wspx-control"
 KEY_SECRETS = {
     "anthropic": ("wspx-key-anthropic", "ANTHROPIC_API_KEY"),

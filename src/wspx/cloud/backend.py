@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
@@ -142,9 +142,35 @@ class ModalBackend:
         self.labs.append(lab)
         return lab
 
+    def export(self, record: SessionRecord, params: dict[str, Any]) -> dict[str, Any]:
+        """Run an export outside the lab (``exporter``) and wait for it."""
+        path = self._fn("download").remote(record.model, record.revision)
+        self.store_volume.commit()  # the exporter mounts the store read-only: the latest state
+        body = {
+            **params,
+            "session": record.id,
+            "model": path,
+            "model_id": record.model,
+            "revision": record.revision,
+            "branch": record.branch,
+            "dtype": record.dtype,
+            "trust_remote_code": record.trust_remote_code,
+        }
+        result: dict[str, Any] = self._fn("exporter").remote(body)
+        return result
+
+    def export_file(self, path: str) -> Iterator[bytes]:
+        """An exported file's bytes, streamed from the exports volume."""
+        from wspx.cloud import EXPORTS_VOLUME
+
+        volume = self.modal.Volume.from_name(EXPORTS_VOLUME, environment_name=ENVIRONMENT)
+        yield from volume.read_file(path)
+
     def start_runner(self, record: SessionRecord, env: dict[str, str]) -> ModalRunner:
-        del record
-        return ModalRunner(self._fn("runner").spawn(env))
+        from wspx.driver.cli import parse
+
+        name = "cli_runner" if record.driver and parse(record.driver) else "runner"
+        return ModalRunner(self._fn(name).spawn(env))
 
     def stop_all(self) -> int:
         n = 0

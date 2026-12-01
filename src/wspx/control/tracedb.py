@@ -168,6 +168,7 @@ class TraceDB:
         turn: int | None,
         latency: float,
         source: str,
+        use_id: str | None = None,
     ) -> int:
         self._exec(
             "INSERT OR REPLACE INTO tool_calls (call_id, session, turn, tool, args, summary, ok, "
@@ -210,9 +211,23 @@ class TraceDB:
                 "summary": result.get("summary", ""),
                 "handles": result.get("handles") or [],
                 "latency": latency,
+                **({"use_id": use_id} if use_id else {}),
             },
             source=source,
         )
+
+    def unlinked(self, session: str, since: float) -> list[dict[str, Any]]:
+        """Calls of the session with no turn yet, newest last (a CLI driver's MCP calls that
+        arrived before the turn that made them)."""
+        rows = self._exec(
+            "SELECT call_id, tool, args, ts FROM tool_calls WHERE session = ? AND turn IS NULL "
+            "AND ts >= ? ORDER BY ts",
+            (session, since),
+        ).fetchall()
+        return [dict(r) | {"args": json.loads(r["args"] or "{}")} for r in rows]
+
+    def link(self, call_id: str, turn: int) -> None:
+        self._exec("UPDATE tool_calls SET turn = ? WHERE call_id = ?", (turn, call_id))
 
     def call(self, call_id: str) -> dict[str, Any] | None:
         row = self._exec("SELECT * FROM tool_calls WHERE call_id = ?", (call_id,)).fetchone()

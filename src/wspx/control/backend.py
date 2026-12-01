@@ -56,6 +56,17 @@ class SessionRecord:
     """GPU time used by labs that have stopped."""
     lab_since: float | None = None
     """When the current lab started (None while cold)."""
+    name: str = ""
+    """What the user calls it (``wspx sessions rename``)."""
+    experiment: str = ""
+    """The experiment it belongs to: the sidebar groups sessions by it (then by project)."""
+    parent: str | None = None
+    """The session it was forked from."""
+    tags: list[str] = field(default_factory=list)
+    snapshots: list[dict[str, Any]] = field(default_factory=list)
+    """Every project snapshot the session ran with, oldest first: ``{snapshot, time}``."""
+    runs: list[dict[str, Any]] = field(default_factory=list)
+    """Each stretch of driving: ``{started, driver, from, hours}`` (``continue`` adds one)."""
 
     def lab_used(self, now: float) -> float:
         return self.lab_seconds + (now - self.lab_since if self.lab_since is not None else 0.0)

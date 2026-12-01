@@ -27,9 +27,11 @@ from wspx.cloud import (
     APP_NAME,
     CONTROL_SECRET,
     ENVIRONMENT,
+    EXPORTS_VOLUME,
     KEY_SECRETS,
     LEDGER_VOLUME,
     MODELS_VOLUME,
+    PRIVATE_VOLUME,
     STORE_VOLUME,
 )
 
@@ -43,6 +45,12 @@ store_volume = modal.Volume.from_name(
 )
 ledger_volume = modal.Volume.from_name(
     LEDGER_VOLUME, create_if_missing=True, environment_name=ENVIRONMENT
+)
+private_volume = modal.Volume.from_name(
+    PRIVATE_VOLUME, create_if_missing=True, environment_name=ENVIRONMENT
+)
+exports_volume = modal.Volume.from_name(
+    EXPORTS_VOLUME, create_if_missing=True, environment_name=ENVIRONMENT
 )
 control_secret = modal.Secret.from_name(CONTROL_SECRET, environment_name=ENVIRONMENT)
 key_secrets = [
@@ -95,7 +103,18 @@ def _deps_for(requires: list[str], extra: str) -> list[str]:
     return deps
 
 
-def _image(extra: str, *, below: Callable[[modal.Image], modal.Image] | None = None) -> modal.Image:
+def _cli_packages() -> list[str]:
+    from wspx.driver.cli import NPM_PACKAGES
+
+    return list(NPM_PACKAGES.values())
+
+
+def _image(
+    extra: str,
+    *,
+    below: Callable[[modal.Image], modal.Image] | None = None,
+    base: modal.Image | None = None,
+) -> modal.Image:
     """The same wspx version as the CLI, with the extras that role runs.
 
     Dependencies get a layer of their own, below wspx itself, so a new wspx
@@ -107,7 +126,7 @@ def _image(extra: str, *, below: Callable[[modal.Image], modal.Image] | None = N
     source = _source_requires()
     requires = source if source is not None else importlib.metadata.requires("wspx") or []
     deps = _deps_for(requires, extra)
-    image = modal.Image.debian_slim(python_version="3.12")
+    image = base if base is not None else modal.Image.debian_slim(python_version="3.12")
     image = image.uv_pip_install(*deps) if deps else image
     if below is not None:  # layers that change less often than wspx itself (vLLM's venv)
         image = below(image)
@@ -120,6 +139,13 @@ def _image(extra: str, *, below: Callable[[modal.Image], modal.Image] | None = N
 control_image = _image("control")
 gateway_image = _image("gateway")
 driver_image = _image("driver")
+cli_driver_image = _image(
+    "driver",
+    base=modal.Image.from_registry("node:22-bookworm-slim", add_python="3.12")
+    .apt_install("ca-certificates")
+    .run_commands("npm install -g " + " ".join(_cli_packages())),
+)
+"""The driver image with the agent CLIs (Claude Code, Codex, Gemini CLI) at pinned versions."""
 lab_image = _image("lab")
 VLLM_COMMIT = "47c0f890d6086aa360dafa2c0e07f15e1f94ba87"
 VLLM_WHEEL = (
@@ -152,7 +178,7 @@ vllm_lab_image = _image(
 
 @app.function(
     image=control_image,
-    volumes={"/store": store_volume},
+    volumes={"/store": store_volume, "/private": private_volume, "/exports": exports_volume},
     secrets=[control_secret],
     max_containers=1,
     scaledown_window=300,
@@ -204,6 +230,19 @@ def runner(env: dict[str, str]) -> str:
 
 
 @app.function(
+    image=cli_driver_image, timeout=24 * 3600, restrict_modal_access=True, nonpreemptible=True
+)
+def cli_runner(env: dict[str, str]) -> str:
+    """A session's driver running an agent CLI headless (``claude-code:``, ``codex:``,
+    ``gemini-cli:``). Like ``runner``, it holds a runner token and a session token for the
+    gateway, never a provider key."""
+    from wspx.driver.run import run_from_env
+
+    result = run_from_env(env)
+    return f"{result.status}: {result.reason}"
+
+
+@app.function(
     image=lab_image, volumes={"/models": models_volume}, secrets=[hf_secret], timeout=6 * 3600
 )
 def download(model: str, revision: str | None = None) -> str:
@@ -228,6 +267,29 @@ def download(model: str, revision: str | None = None) -> str:
         )
         models_volume.commit()
     return str(target)
+
+
+@app.function(
+    image=lab_image,
+    volumes={
+        "/models": models_volume.read_only(),
+        "/store": store_volume.read_only(),
+        "/exports": exports_volume,
+    },
+    secrets=[hf_secret],
+    cpu=8.0,
+    memory=64 * 1024,
+    timeout=6 * 3600,
+)
+def exporter(params: dict) -> dict:  # type: ignore[type-arg]
+    """An export outside the lab (``wspx.cloud.exporter``): the store read-only, the model
+    from the models volume, the result on the exports volume (and the Hub when asked)."""
+    from wspx.cloud.exporter import run_export
+
+    try:
+        return run_export(params)
+    finally:
+        exports_volume.commit()
 
 
 @app.function(image=control_image, schedule=modal.Period(minutes=5), timeout=300)

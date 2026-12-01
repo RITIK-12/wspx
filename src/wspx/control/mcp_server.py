@@ -19,8 +19,11 @@ from wspx import __version__
 from wspx.integrations import skill_text
 from wspx.tools import mcp_tools
 
-CallFn = Callable[[str | None, str, dict[str, Any]], dict[str, Any]]
-"""(session or None, tool, arguments) → tool result dict."""
+CallFn = Callable[..., dict[str, Any]]
+"""(session or None, tool, arguments, meta) → tool result dict. ``meta``: who is calling
+(``source``: ``driver`` for a session's own CLI driver) and the request's ``_meta``."""
+ListFn = Callable[[str | None], list[dict[str, Any]]]
+"""(session or None) → the tools that session is offered."""
 FetchFn = Callable[[str, str], tuple[bytes, str]]
 """(session, attachment object id) → bytes and media type."""
 
@@ -59,17 +62,42 @@ def _content(result: dict[str, Any], text: str, fetch: FetchFn | None) -> list[A
     return out
 
 
-def build_server(call: CallFn, *, fetch: FetchFn | None = None) -> Server[Any]:
-    async def list_tools(_ctx: Any, _params: Any) -> types.ListToolsResult:
-        return types.ListToolsResult(tools=_tool_list())
+def build_server(
+    call: CallFn, *, fetch: FetchFn | None = None, tools_for: ListFn | None = None
+) -> Server[Any]:
+    def _session(ctx: Any) -> str | None:
+        request = getattr(ctx, "request", None)
+        if request is None:
+            return None
+        found = request.headers.get("x-wspx-session") or request.query_params.get("session")
+        return str(found) if found else None
+
+    async def list_tools(ctx: Any, _params: Any) -> types.ListToolsResult:
+        if tools_for is None:
+            return types.ListToolsResult(tools=_tool_list())
+        offered = await anyio.to_thread.run_sync(tools_for, _session(ctx))
+        return types.ListToolsResult(
+            tools=[
+                types.Tool(
+                    name=t["name"], description=t["description"], input_schema=t["inputSchema"]
+                )
+                for t in offered
+            ]
+        )
 
     async def call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         request = getattr(ctx, "request", None)
-        session = None
-        if request is not None:
-            session = request.headers.get("x-wspx-session") or request.query_params.get("session")
+        session = _session(ctx)
+        meta: dict[str, Any] = {"source": "mcp"}
+        if request is not None and request.headers.get("x-wspx-source"):
+            meta["source"] = request.headers["x-wspx-source"]
+        raw_meta = getattr(params, "meta", None)
+        if raw_meta is not None:
+            meta["request_meta"] = (
+                raw_meta.model_dump() if hasattr(raw_meta, "model_dump") else dict(raw_meta)
+            )
         result = await anyio.to_thread.run_sync(
-            call, session, params.name, dict(params.arguments or {})
+            call, session, params.name, dict(params.arguments or {}), meta
         )
         text = result.get("summary", "")
         if result.get("call_id"):
