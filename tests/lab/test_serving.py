@@ -380,3 +380,20 @@ def test_a_cache_reset_that_did_not_take_is_reported(monkeypatch: pytest.MonkeyP
         "reset_mm_cache": "ok",
         "reset_encoder_cache": "absent",
     }
+
+
+def test_values_vllm_holds_but_answers_otherwise_on_are_named_as_such(tmp_path: Path) -> None:
+    """Seen live: vLLM held Inkling's edited vision layer scale (its own values said so) and
+    its image answer did not move with transformers'. The check says the engines differ,
+    not that the push was lost, and still refuses a test there."""
+    import copy
+
+    lab, worker, _ = vllm_lab(tmp_path, agreement_prompts=2)
+    worker.frozen = copy.deepcopy(worker.model)
+    lab.edit.scale("lm_head.weight", factor=8.0)
+    report = lab.check()
+    assert any(d.code == "E111" for d in report.diagnostics), report.summary()
+    assert "vLLM holds the values pushed" in report.summary()
+    assert "compute this part of the model differently" in report.summary()
+    with pytest.raises(WspxError, match="vLLM holds the values pushed"):
+        lab.complete(PROMPTS, max_tokens=2)

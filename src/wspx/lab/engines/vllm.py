@@ -1145,14 +1145,31 @@ class VLLMEngine(Engine):
             "canaries": canaries,
             "landed": dict(self.landed),
             "resets": dict(self.resets),
-            "message": ""
-            if ok
-            else "vLLM does not serve these weights as transformers holds them: "
-            + "; ".join(failed)
-            + ". A test or eval now would measure other weights than the ones staged",
+            "message": "" if ok else self._unserved_message(failed),
         }
         self.served = result
         return result
+
+    def _unserved_message(self, failed: list[str]) -> str:
+        """Why a push fails the canary. When vLLM's own values show it holds every edited
+        tensor it can report, the engines compute that part of the model differently (seen
+        live: Inkling's vision layer scale, held by vLLM, moved transformers' image answer
+        and not vLLM's): a test on vLLM would not measure what transformers shows."""
+        landed = self.landed or {}
+        held = int(landed.get("checked") or 0) > 0 and not landed.get("missed")
+        if held:
+            return (
+                "vLLM holds the values pushed (checked in its own parameters), but does not "
+                "answer as transformers does on them: "
+                + "; ".join(failed)
+                + ". The two engines compute this part of the model differently, so a test "
+                "or eval on vLLM would not measure what transformers shows"
+            )
+        return (
+            "vLLM does not serve these weights as transformers holds them: "
+            + "; ".join(failed)
+            + ". A test or eval now would measure other weights than the ones staged"
+        )
 
     def served_check(self, text: Text) -> dict[str, Any] | None:
         """Push what changed and check it on the canary (``check`` reports this)."""

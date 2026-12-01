@@ -39,6 +39,9 @@ class FakeWorker:
         self.requests: list[dict[str, Any]] = []
         self.digests = True
         """Whether it reports its parameters' values (the extension's ``wspx_digests``)."""
+        self.frozen: torch.nn.Module | None = None
+        """A model it generates from instead, whatever its parameters hold (a vLLM whose
+        kernels compute a part of the model otherwise)."""
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -49,7 +52,7 @@ class FakeWorker:
             self.requests.append(body)
             prompts = [r["ids"] for r in body["requests"]]
             rows = analysis.generate_scored(
-                self.model,
+                self.frozen or self.model,
                 self.text,
                 prompts,
                 max_tokens=body["max_tokens"],
