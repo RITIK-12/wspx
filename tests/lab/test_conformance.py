@@ -781,7 +781,8 @@ def test_what_fable_found_on_inkling_at_0_1_1(inkling: Any, tmp_path: Any) -> No
         "edit",
         {"op": "scale", "args": {"targets": "L10.mlp.experts.down_proj[3]", "factor": 0.5}},
     )
-    assert "W201" in halved.summary  # judged per expert: half of expert 3, not 1/16 of 8 experts
+    # judged per expert: half of expert 3, not 1/16 of 8 experts (a number, not a warning)
+    assert "relative norm change 0.5" in halved.summary
     call(
         lab,
         "edit",

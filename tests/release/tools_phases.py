@@ -79,7 +79,74 @@ rows = m.complete(["Say hello."], max_tokens=8)
 print("complete", rows[0]["output_tokens"])
 '''
 
+BENCH = """from wspx.testing import Benchmark
+
+
+class Capitals(Benchmark):
+    name = "capitals"
+    max_tokens = 16
+    temperature = 0.7
+    small = 4
+
+    def items(self):
+        rows = [("France", "Paris"), ("Germany", "Berlin"), ("Italy", "Rome"), ("Spain", "Madrid"),
+                ("Japan", "Tokyo"), ("Egypt", "Cairo")]
+        return [
+            {"id": c, "prompt": f"The capital of {c} is", "label": a, "category": "eu" if i < 4 else "other"}
+            for i, (c, a) in enumerate(rows)
+        ]
+
+    def score(self, item, answer):
+        return float(item["label"].lower() in answer.lower())
+"""
+
+ROOM = '''"""vLLM asleep while a probe runs, awake after; and one item sampled alone and in a batch."""
+
+import torch
+
+import wspx
+from wspx.lab import analysis
+
+m = wspx.session()
+batch = m.text.batch(["The capital of France is"], m.device)
+with m.engine.asleep():
+    with torch.no_grad():
+        logits = analysis.forward(m.model, m.ir, batch.ids, batch.mask, batch.extra)
+print("asleep forward", m.text.show(int(logits[0, -1].argmax())))
+print("awake", str(m.generate("The capital of France is", max_tokens=6)).splitlines()[0])
+item = "Name a colour."
+others = [f"Name a number above {i}." for i in range(7)]
+alone = m.complete([item], max_tokens=24, temperature=1.0, seed=3)[0]["ids"]
+together = m.complete([*others, item], max_tokens=24, temperature=1.0, seed=3)[-1]["ids"]
+again = m.complete([item], max_tokens=24, temperature=1.0, seed=3)[0]["ids"]
+m.returns({"alone_equals_batch": alone == together, "alone_equals_alone": alone == again})
+'''
+
 CHAT = "What is the capital of France? Answer in one word."
+
+FAMILIES = {
+    # what the experiment edited, and the tensors it saw never reach vLLM (marked *)
+    "vision layer scale*": (lambda n: "visual" in n and ("lambda_1" in n or "ls_1" in n), 0.5),
+    "attention q norm scale*": (lambda n: "q_proj.norm" in n or "q_l2_clip" in n, 0.6),
+    "relative position bias norm scale*": (
+        lambda n: "relative_position_bias.norm" in n or "rel_l2_clip" in n,
+        0.6,
+    ),
+    "attention sink projection": (lambda n: "sink" in n and "visual" not in n, 1.5),
+    "loop message gate": (lambda n: "message_gate" in n, 1.5),
+    "value projection": (lambda n: "v_proj" in n and "visual" not in n, 1.5),
+    "router": (lambda n: "router" in n, 1.5),
+    "vision qkv": (lambda n: "visual" in n and ("q_proj" in n or "qkv" in n), 1.5),
+    "vision position embedding": (lambda n: "visual" in n and "position" in n, 1.5),
+    "projector (merger)": (
+        lambda n: "merger" in n or "proj_out" in n or "multi_modal_projector" in n,
+        1.3,
+    ),
+    "token embedding": (lambda n: "embed_tokens" in n or n.endswith("embed.weight"), 1.3),
+    "unembedding": (lambda n: "lm_head" in n or "unembed" in n, 1.3),
+}
+"""Every kind of tensor an edit can target: its edit must move vLLM's canary as it moves
+transformers'. A pattern on the raw parameter names, and the scale applied."""
 POSITIVE = ["Bonjour, je m'appelle Marie.", "Le chat est sur la table.", "Nous allons au marché."]
 NEGATIVE = ["Hello, my name is Mary.", "The cat is on the table.", "We are going to the market."]
 
@@ -96,7 +163,9 @@ def _project() -> None:
     (PROJECT / "prompts").mkdir(exist_ok=True)
     (PROJECT / "wspx.toml").write_text(TOML)
     (PROJECT / "wtests" / "test_facts.py").write_text(SUITE)
+    (PROJECT / "wtests" / "bench.py").write_text(BENCH)
     (PROJECT / "scripts" / "probe.py").write_text(SCRIPT)
+    (PROJECT / "scripts" / "room.py").write_text(ROOM)
     img = Image.new("RGB", (448, 448), "white")
     ImageDraw.Draw(img).ellipse((96, 96, 352, 352), fill=(220, 30, 30))
     img.save(PROJECT / "prompts" / "circle.png")
@@ -137,6 +206,43 @@ def _tail(path: Path, n: int = 60) -> str:
     if not path.exists():
         return ""
     return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
+
+
+def _patch_matches(patch: Path, merged: Path) -> bool:
+    """Each tensor of the patch, put in the base, is byte for byte the merged export's."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    manifest = json.loads((patch / "manifest.json").read_text())
+    stored = load_file(str(patch / "patch.safetensors"))
+
+    def find(folder: Path, name: str) -> torch.Tensor | None:
+        for f in sorted(folder.glob("*.safetensors")):
+            with safe_open(str(f), framework="pt") as fh:
+                if name in fh.keys():  # noqa: SIM118
+                    return fh.get_tensor(name)
+        return None
+
+    if not manifest["tensors"]:
+        return False
+    for e in manifest["tensors"]:
+        base, want = find(Path(MODEL), e["name"]), find(merged, e["name"])
+        if base is None or want is None:
+            return False
+        value = stored[e["name"]]
+        if "rows" in e:
+            base[e["rows"]] = value
+            value = base
+        elif "cols" in e:
+            base[:, e["cols"]] = value
+            value = base
+        if not torch.equal(
+            value.view(torch.uint8) if value.element_size() == 1 else value,
+            want.view(torch.uint8) if want.element_size() == 1 else want,
+        ):
+            return False
+    return True
 
 
 def _follow(lab_log: Path, vllm_log: Path) -> None:
@@ -353,14 +459,131 @@ def run(out_path: str) -> None:
         check("a twelve-layer push reaches vLLM", bool(big.get("ok")))
         tool("vcs discard", "vcs", {"action": "discard"})
         tool("generate after discard", "generate", {"prompt": _chat(CHAT), "max_tokens": 24})
+        # ---- every kind of tensor: an edit must reach vLLM (seen live: four never did)
+        listed = tool("arch every tensor", "arch", {"scope": "*", "limit": 2000})
+        names = [r["param"] for r in listed.get("data", {}).get("rows", [])]
+        served: dict[str, Any] = {}
+        for family, (pick, factor) in FAMILIES.items():
+            found = next((n for n in names if pick(n)), None)
+            if found is None:
+                served[family] = "no such tensor in this model"
+                continue
+            e = tool(
+                f"edit {family}",
+                "edit",
+                {"op": "scale", "args": {"targets": found, "factor": factor}},
+            )
+            if not e.get("ok"):
+                served[family] = f"edit refused: {e.get('summary', '')[:200]}"
+                tool("vcs discard", "vcs", {"action": "discard"})
+                continue
+            c = tool(f"check {family}", "check", {})
+            canaries = ((c.get("data") or {}).get("stats") or {}).get("served") or {}
+            served[family] = {
+                "tensor": found,
+                "ok": canaries.get("ok"),
+                "canaries": canaries.get("canaries"),
+                "e111": "E111" in c.get("summary", ""),
+            }
+            if canaries.get("canaries") and any(
+                r.get("measurable") for r in canaries["canaries"].values()
+            ):
+                check(
+                    f"{family} reaches vLLM",
+                    bool(canaries.get("ok")) and "E111" not in c.get("summary", ""),
+                )
+            tool("vcs discard", "vcs", {"action": "discard"})
+        report["served"] = served
+        # ---- an expert edit, written in NVFP4/MXFP8 and pushed
+        ex = tool(
+            "edit one expert",
+            "edit",
+            {"op": "scale", "args": {"targets": f"{EXPERTS}[3]", "factor": 2.0}},
+        )
+        if ex.get("ok"):
+            c = tool("check one expert", "check", {})
+            stats = ((c.get("data") or {}).get("stats") or {}).get("served") or {}
+            check(
+                "an expert edit reaches vLLM",
+                bool(stats.get("ok", True)) and "E111" not in c.get("summary", ""),
+            )
+        tool("vcs discard", "vcs", {"action": "discard"})
+        # ---- the new probes, benchmarks with sizes and samples, compare and the null band
+        tool(
+            "attention on a loop pass",
+            "attention",
+            {"prompt": "The capital of France is", "layer": "L8@2", "top": 4},
+        )
+        pt = tool(
+            "patch one pass into another",
+            "patch",
+            {
+                "prompt": "The capital of France is",
+                "source": "resid.L8@1",
+                "target": "resid.L8@2",
+                "token": " Paris",
+            },
+        )
+        check(
+            "patching across passes moves the answer",
+            bool(pt.get("ok")) and pt["data"]["patch"]["kl"] > 0,
+        )
+        b = tool(
+            "benchmark small, 2 samples",
+            "test",
+            {"suite": "capitals", "size": "small", "samples": 2},
+        )
+        check(
+            "a benchmark runs at a size with samples",
+            bool(b.get("ok")) and "2 samples per item" in b.get("summary", ""),
+        )
+        tool(
+            "edit for compare",
+            "edit",
+            {"op": "scale", "args": {"targets": ATTN_OUT, "factor": 1.2}},
+        )
+        cmp_ = tool("compare with the null band", "compare", {"suite": "facts", "null": 1})
+        check("compare runs a null band", "null band (1 placebo" in cmp_.get("summary", ""))
+        tool("placebo", "edit", {"op": "placebo", "args": {"targets": ATTN_OUT, "strength": 0.001}})
+        tool("check the placebo", "check", {})
+        tool("vcs discard", "vcs", {"action": "discard"})
+        fl = tool(
+            "fit_lowrank",
+            "edit",
+            {
+                "op": "fit_lowrank",
+                "args": {
+                    "targets": [ATTN_OUT],
+                    "prompts": ["The capital of France is"],
+                    "completions": [" Lyon"],
+                    "rank": 2,
+                    "steps": 3,
+                    "lr": 0.01,
+                },
+            },
+        )
+        check("fit_lowrank lowers its loss", "fit_lowrank: loss" in fl.get("summary", ""))
+        tool("vcs discard", "vcs", {"action": "discard"})
+        room = tool(
+            "vLLM sleeps for a probe; an item samples alike in any batch",
+            "run",
+            {"script": "scripts/room.py"},
+        )
+        report["batch"] = (room.get("data") or {}).get("result")
+        check("vLLM wakes after sleeping for a probe", "awake" in room.get("summary", ""))
         # ---- the SDK, exports, background jobs
         tool("run a script", "run", {"script": "scripts/probe.py"})
         tool("export bundle", "export", {"kind": "bundle", "path": "out/tools.bundle"})
+        tool("export patch", "export", {"kind": "patch", "path": "out/patch"})
         tool("export merged", "export", {"kind": "merged", "path": "out/merged"})
         merged = PROJECT / "out" / "merged"
         check(
             "merged export is a checkpoint",
             (merged / "config.json").is_file() and any(merged.glob("*.safetensors")),
+        )
+        check(
+            "a patch is the merged export's changed tensors",
+            _patch_matches(PROJECT / "out" / "patch", merged),
         )
         r = http.post(
             "/jobs",
