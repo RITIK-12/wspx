@@ -3,6 +3,7 @@ lab server starts as the sandbox starts it (the vLLM lab image, vLLM holding the
 of the model) and each tool is called over its HTTP API, background jobs included.
 
     modal run --detach --env wspx tests/release/tools_h100.py
+    modal run --detach --env wspx tests/release/tools_h100.py --retest   # what failed before
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ image = vllm_lab_image.add_local_file(
     timeout=3 * 3600,
     volumes={"/models": models_volume.read_only()},
 )
-def tools() -> dict:  # type: ignore[type-arg]
+def tools(retest: bool = False) -> dict:  # type: ignore[type-arg]
     import sys
     from pathlib import Path
 
@@ -35,7 +36,7 @@ def tools() -> dict:  # type: ignore[type-arg]
     import tools_phases
 
     out = "/tmp/tools.json"
-    tools_phases.run(out)
+    tools_phases.run(out, retest=retest)
     report: dict = json.loads(Path(out).read_text())  # type: ignore[type-arg]
     # in the app's logs too: a detached run (--detach) outlives a dropped connection
     print("WSPX-REPORT " + json.dumps(report, default=str), flush=True)
@@ -43,8 +44,8 @@ def tools() -> dict:  # type: ignore[type-arg]
 
 
 @app.local_entrypoint()
-def main() -> None:
-    report = tools.remote()
+def main(retest: bool = False) -> None:
+    report = tools.remote(retest)
     print(json.dumps(report, indent=2, default=str))
     print(
         f"{len(report['calls']) - len(report['failed'])}/{len(report['calls'])} calls ok; "
