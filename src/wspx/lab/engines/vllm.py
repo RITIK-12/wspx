@@ -461,6 +461,8 @@ class VLLMEngine(Engine):
         """Caches the last push reset in vLLM (prefix, multimodal, encoder) and how it went."""
         self.landed: dict[str, Any] = {}
         """The last push's edited tensors checked in vLLM's own parameters, and any it lacks."""
+        self._digest_gaps: dict[str, str] = {}
+        """Tensors vLLM could not report its value of in the last ask, and why."""
         self.proc: subprocess.Popen[bytes] | None = None
         self.log = log
         self.plan = plan
@@ -963,12 +965,16 @@ class VLLMEngine(Engine):
         if not names:
             return {}
         try:
-            r = self.http.post("/weights/digests", json={"names": sorted(names)})
-            if r.status_code != 200:
-                return {}
-            return dict((r.json() or {}).get("digests") or {})
-        except (httpx.HTTPError, ValueError):
+            r = self.http.post("/digests", json={"names": sorted(names)})
+            body = r.json() if r.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError) as exc:
+            self._digest_gaps = {"*": f"{type(exc).__name__}: {exc}"[:200]}
             return {}
+        if r.status_code != 200 or body.get("error"):
+            self._digest_gaps = {"*": str(body.get("error") or f"HTTP {r.status_code}")[:200]}
+            return {}
+        self._digest_gaps = dict(body.get("unmatched") or {})
+        return dict(body.get("digests") or {})
 
     def _check_landed(
         self,
@@ -981,8 +987,11 @@ class VLLMEngine(Engine):
         Inkling's q and r norm scales and vision layer scales were sent and never landed).
         Tensors in a fused or quantized parameter are left to the canary."""
         self.landed = {}
+        if not sent:
+            return
         names = set(sent) & set(before)
         if not names:
+            self.landed = {"checked": 0, "missed": [], "unmatched": dict(self._digest_gaps)}
             return
         after = self._digests(names)
         self._producer_map()
@@ -1002,6 +1011,8 @@ class VLLMEngine(Engine):
             if producer is not None:
                 self.dropped[producer] = ck
         self.landed = {"checked": len(after), "missed": missed}
+        if self._digest_gaps:
+            self.landed["unmatched"] = dict(self._digest_gaps)
         edited = state.tensors()
         if any(self._producers.get(m.split(" ")[0]) in edited for m in missed):
             raise WspxError(
@@ -1105,7 +1116,6 @@ class VLLMEngine(Engine):
                 measurable = size >= max(SERVED_MIN_SHIFT, 4 * noise) and staged >= max(
                     2 * base_gap, 0.005
                 )
-                apart = gap - base_gap
                 row = {
                     "staged_kl": round(staged, 6),
                     "served_kl": round(served, 6),
@@ -1116,9 +1126,7 @@ class VLLMEngine(Engine):
                     "noise": round(noise, 4),
                     "measurable": measurable,
                 }
-                # both signs of a push vLLM did not take: the engines drift apart by half the
-                # edit's effect or more, and vLLM did not move along it
-                if measurable and apart > 0.5 * staged and share < SERVED_SHARE:
+                if measurable and share < SERVED_SHARE:
                     failed.append(
                         f"on the {kind} canary transformers moved KL {staged:.3g} from the base, "
                         f"the engines are {gap:.3g} apart ({base_gap:.2g} on the base) and vLLM "
@@ -1136,6 +1144,7 @@ class VLLMEngine(Engine):
             "ok": ok,
             "canaries": canaries,
             "landed": dict(self.landed),
+            "resets": dict(self.resets),
             "message": ""
             if ok
             else "vLLM does not serve these weights as transformers holds them: "
@@ -1257,6 +1266,9 @@ class VLLMEngine(Engine):
             "top_p": top_p,
             "seed": seed,
             "watch": [int(w) for w in watch],
+            # the weights these requests run on: vLLM shares cached KV blocks and encoded
+            # images only between requests on the same weights
+            "weights": f"{self.weights()}:{len(self.syncs)}",
         }
         rows: dict[int, dict[str, Any]] = {}
         seconds = 0.0

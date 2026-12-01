@@ -227,3 +227,156 @@ def test_the_canary_shift_is_carried_by_likely_tokens_not_the_tail() -> None:
     head = _shift(base, [[-0.4, -1.3, -30.0, -45.0]])  # the answer itself moves
     assert float(tail.norm()) < 1e-3
     assert float(head.norm()) > 0.05
+
+
+def test_the_reload_placeholders_get_a_param_argument_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM records each layer's tensors on the meta device, their loaders with them, before
+    the cold start; its reload loads through those (seen live: q/r scales never landed)."""
+    import sys
+    import types
+
+    from wspx.lab.engines import vllm_ext
+
+    class Attn(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_scale = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+
+    m = Attn()
+    meta = torch.nn.Parameter(torch.empty(4, device="meta"), requires_grad=False)
+    meta.weight_loader = lambda p, w: p.data.copy_(w)  # type: ignore[attr-defined]
+    info = types.SimpleNamespace(restore_metadata=({"q_scale": meta}, {}))
+    layerwise = types.ModuleType("vllm.model_executor.model_loader.reload.layerwise")
+    layerwise.LAYERWISE_INFO = {m: info}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, layerwise.__name__, layerwise)
+    assert vllm_ext._name_meta_loaders(m) == [".q_scale (reload placeholder)"]
+    loader = meta.weight_loader  # type: ignore[attr-defined]
+    bound = inspect.signature(loader).bind(meta, torch.ones(4))
+    bound.arguments["param"] = m.q_scale  # what the reload does, now that it can
+    loader(*bound.args, **bound.kwargs)
+    assert torch.equal(m.q_scale.data, torch.ones(4))
+    assert vllm_ext._name_meta_loaders(m) == []  # once
+
+
+def _fake_vllm(monkeypatch: pytest.MonkeyPatch, keys: set[str]) -> None:
+    import sys
+    import types
+    from typing import TypedDict
+
+    class TokensPrompt(TypedDict, total=False):
+        prompt_token_ids: list[int]
+        cache_salt: str
+
+    vllm = types.ModuleType("vllm")
+    vllm.TokensPrompt = TokensPrompt  # type: ignore[attr-defined]
+    inputs = types.ModuleType("vllm.inputs")
+    inputs.TextPrompt = type(  # type: ignore[attr-defined]
+        "TextPrompt", (), {"__required_keys__": {"prompt"}, "__optional_keys__": keys}
+    )
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.inputs", inputs)
+
+
+def test_every_request_carries_the_weights_it_runs_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM then reuses cached KV blocks and encoded images only on the same weights."""
+    import base64
+
+    from wspx.lab.engines import vllm_worker
+
+    _fake_vllm(monkeypatch, {"cache_salt", "multi_modal_uuids", "multi_modal_data"})
+    monkeypatch.setattr(vllm_worker, "_image", lambda data: f"image {data}")
+    image = base64.b64encode(b"png").decode()
+    a = vllm_worker._prompt({"prompt": "Look", "images": [image]}, "abc:1")
+    b = vllm_worker._prompt({"prompt": "Look", "images": [image]}, "def:2")
+    assert a["cache_salt"] == "abc:1"
+    assert b["cache_salt"] == "def:2"
+    assert a["multi_modal_uuids"]["image"][0].startswith("abc:1:")
+    assert a["multi_modal_uuids"]["image"] != b["multi_modal_uuids"]["image"]
+    ids = vllm_worker._prompt({"ids": [1, 2]}, "abc:1")
+    assert ids["cache_salt"] == "abc:1"
+    _fake_vllm(monkeypatch, {"multi_modal_data"})  # an older vLLM: plain prompts
+    old = vllm_worker._prompt({"prompt": "Look", "images": [image]}, "abc:1")
+    assert "cache_salt" not in old
+    assert "multi_modal_uuids" not in old
+
+
+def test_the_lab_names_the_weights_each_generation_runs_on(tmp_path: Path) -> None:
+    lab, worker, _ = vllm_lab(tmp_path, agreement_prompts=0)
+    lab.generate(PROMPTS, max_tokens=2)
+    before = worker.requests[-1]["weights"]
+    lab.edit.scale("L1.mlp.down", factor=2.0)
+    lab.generate(PROMPTS, max_tokens=2)
+    after = worker.requests[-1]["weights"]
+    assert before.startswith("base")
+    assert after != before
+
+
+def test_the_worker_routes_digests_past_the_weight_phases() -> None:
+    """Seen live: ``POST /weights/{phase}`` took ``/weights/digests``, and the check of what
+    vLLM holds never ran."""
+    from fastapi.testclient import TestClient
+
+    from wspx.lab.engines import vllm_worker
+
+    class Engine:
+        async def is_sleeping(self) -> bool:
+            return False
+
+        async def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
+            assert method == "wspx_digests"
+            return [{"found": {n: {"sum": 1.0} for n in args[0]}, "unmatched": {"x": "why"}}]
+
+    old = dict(vllm_worker.STATE)
+    vllm_worker.STATE.update(engine=Engine(), error=None)
+    try:
+        client = TestClient(vllm_worker.build_app([], "t"))
+        r = client.post("/digests", json={"names": ["a"]}, headers={"authorization": "Bearer t"})
+    finally:
+        vllm_worker.STATE.clear()
+        vllm_worker.STATE.update(old)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"digests": {"a": {"sum": 1.0}}, "unmatched": {"x": "why"}}
+
+
+def test_a_cache_reset_that_did_not_take_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from fastapi.testclient import TestClient
+
+    from wspx.lab.engines import vllm_worker
+
+    base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    base.WeightTransferInitRequest = dict  # type: ignore[attr-defined]
+    base.WeightTransferUpdateRequest = dict  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+
+    class Engine:
+        async def finish_weight_update(self, version: Any) -> None:
+            return None
+
+        async def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
+            return [{}]
+
+        async def reset_prefix_cache(self) -> bool:
+            return False  # blocks still held
+
+        async def reset_mm_cache(self) -> None:
+            return None
+
+    old = dict(vllm_worker.STATE)
+    vllm_worker.STATE.update(engine=Engine(), error=None)
+    try:
+        client = TestClient(vllm_worker.build_app([], "t"))
+        r = client.post(
+            "/weights/finish", json={"version": "v1"}, headers={"authorization": "Bearer t"}
+        )
+    finally:
+        vllm_worker.STATE.clear()
+        vllm_worker.STATE.update(old)
+    assert r.status_code == 200, r.text
+    assert r.json()["resets"] == {
+        "reset_prefix_cache": "not reset",
+        "reset_mm_cache": "ok",
+        "reset_encoder_cache": "absent",
+    }

@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import hashlib
 import inspect
 import io
 import json
@@ -92,20 +93,50 @@ def _video(spec: dict[str, Any]) -> Any:
     return (frames, meta)
 
 
-def _prompt(req: dict[str, Any]) -> Any:
+def _prompt(req: dict[str, Any], salt: str | None = None) -> Any:
+    """One request as vLLM takes it. ``salt``: the weights it runs on. Cached KV blocks and
+    encoded images are then shared only by requests on the same weights (seen live: a push
+    whose cache reset did not take served images partly from the old weights)."""
     from vllm import TokensPrompt
 
+    keys = _prompt_keys()
     if "ids" in req:
-        return TokensPrompt(prompt_token_ids=[int(t) for t in req["ids"]])
+        prompt = TokensPrompt(prompt_token_ids=[int(t) for t in req["ids"]])
+        if salt and "cache_salt" in keys:
+            prompt["cache_salt"] = salt
+        return prompt
     data: dict[str, Any] = {}
+    uuids: dict[str, list[str]] = {}
     if req.get("images"):
         data["image"] = [_image(i) for i in req["images"]]
+        uuids["image"] = [_uuid(salt, i) for i in req["images"]]
     if req.get("videos"):
         data["video"] = [_video(v) for v in req["videos"]]
+        uuids["video"] = [_uuid(salt, json.dumps(v, sort_keys=True)) for v in req["videos"]]
     out: dict[str, Any] = {"prompt": req["prompt"]}
     if data:
         out["multi_modal_data"] = data
+        if salt and "multi_modal_uuids" in keys:
+            out["multi_modal_uuids"] = uuids
+    if salt and "cache_salt" in keys:
+        out["cache_salt"] = salt
     return out
+
+
+def _uuid(salt: str | None, content: str) -> str:
+    """An image's cache key: what it is, and the weights it is encoded with."""
+    return f"{salt or 'base'}:{hashlib.sha256(content.encode()).hexdigest()}"
+
+
+def _prompt_keys() -> set[str]:
+    """What this vLLM's prompts take (``cache_salt``, ``multi_modal_uuids``)."""
+    try:
+        from vllm.inputs import TextPrompt
+    except Exception:
+        return set()
+    return set(getattr(TextPrompt, "__required_keys__", set())) | set(
+        getattr(TextPrompt, "__optional_keys__", set())
+    )
 
 
 def _sampling(engine: Any, body: dict[str, Any], seed: int | None = None) -> Any:
@@ -237,6 +268,7 @@ def build_app(engine_argv: list[str], token: str) -> Any:
         e = engine()
         body = await request.json()
         watch = [int(t) for t in body.get("watch", [])]
+        salt = str(body["weights"]) if body.get("weights") else None
         shared = _sampling(e, body)
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
@@ -244,7 +276,8 @@ def build_app(engine_argv: list[str], token: str) -> Any:
             final = None
             params = shared if "seed" not in req else _sampling(e, body, int(req["seed"]))
             try:
-                async for out in e.generate(_prompt(req), params, request_id=uuid.uuid4().hex):
+                prompt = _prompt(req, salt)
+                async for out in e.generate(prompt, params, request_id=uuid.uuid4().hex):
                     final = out
                 await queue.put(_row(i, final, watch))
             except Exception as exc:  # one bad request does not lose the others
@@ -292,8 +325,9 @@ def build_app(engine_argv: list[str], token: str) -> Any:
                     resets[reset] = "absent"
                     continue
                 try:
-                    await fn()
-                    resets[reset] = "ok"
+                    done = await fn()
+                    # reset_prefix_cache says False when blocks are still held
+                    resets[reset] = "not reset" if done is False else "ok"
                 except Exception as exc:
                     resets[reset] = f"failed: {type(exc).__name__}: {exc}"[:300]
             return {"ok": True, "update": last, "resets": resets}
@@ -320,7 +354,7 @@ def build_app(engine_argv: list[str], token: str) -> Any:
                     await fn()
         return {"ok": True, "sleeping": False}
 
-    @app.post("/weights/digests")
+    @app.post("/digests")
     async def digests(request: Request) -> dict[str, Any]:
         """vLLM's own values of the parameters some checkpoint tensors fill (their sums)."""
         body = await request.json()
@@ -335,7 +369,8 @@ def build_app(engine_argv: list[str], token: str) -> Any:
             out = await e.collective_rpc("wspx_digests", args=(list(body.get("names", [])),))
         except Exception as exc:
             return {"digests": {}, "error": f"{type(exc).__name__}: {exc}"[:300]}
-        return {"digests": out[0] if out else {}}
+        first = (out[0] if out else None) or {}
+        return {"digests": first.get("found", {}), "unmatched": first.get("unmatched", {})}
 
     @app.get("/weights/incomplete")
     async def incomplete() -> dict[str, Any]:

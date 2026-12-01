@@ -70,7 +70,7 @@ class FakeWorker:
             ]
             lines.append(json.dumps({"done": True, "seconds": 0.01}))
             return httpx.Response(200, content="\n".join(lines).encode())
-        if path == "/weights/digests" and self.digests:
+        if path == "/digests" and self.digests:
             state = self.model.state_dict()
             out = {}
             for name in json.loads(request.content)["names"]:
@@ -82,7 +82,7 @@ class FakeWorker:
                         "abs": float(t.abs().sum()),
                         "numel": t.numel(),
                     }
-            return httpx.Response(200, json={"digests": out})
+            return httpx.Response(200, json={"digests": out, "unmatched": {}})
         return httpx.Response(404, json={"detail": path})
 
 

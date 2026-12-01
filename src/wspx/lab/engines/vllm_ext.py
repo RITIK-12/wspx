@@ -218,6 +218,8 @@ def _patch_finish() -> bool:
     def start_reload(model: Any) -> Any:
         SENT.clear()
         _TOUCHED.clear()
+        with contextlib.suppress(Exception):
+            NAMED.extend(_name_meta_loaders(model))
         return begin(model)
 
     @functools.wraps(original)
@@ -314,6 +316,29 @@ def _name_loaders(model: Any) -> list[str]:
             continue
         if _set_loader(param, _param_named(loader)):
             done.append(pname)
+    return done
+
+
+def _name_meta_loaders(model: Any) -> list[str]:
+    """The same for the placeholders vLLM's reload loads through: it recorded each layer's
+    tensors on the meta device, their loaders with them, before the cold start renamed the
+    live ones (seen live: Inkling's q and r norm scales went into the placeholder)."""
+    from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
+    done = []
+    for mname, module in model.named_modules():
+        info = LAYERWISE_INFO.get(module)
+        if info is None or not info.restore_metadata:
+            continue
+        for pname, meta in (info.restore_metadata[0] or {}).items():
+            loader = getattr(meta, "weight_loader", None)
+            if loader is None or getattr(loader, "_wspx_named", None) is not None:
+                continue
+            first = _first_arg(loader)
+            if first is None or first == "param":
+                continue
+            if _set_loader(meta, _param_named(loader)):
+                done.append(f"{mname}.{pname} (reload placeholder)")
     return done
 
 
@@ -487,13 +512,14 @@ class WspxWorkerExtension:
         runner = getattr(self, "model_runner", None)
         model = getattr(runner, "model", None)
         if model is None:
-            return {}
+            return {"found": {}, "unmatched": dict.fromkeys(names, "no model")}
         params = dict(model.named_parameters())
         by_source: dict[str, list[str]] = {}
         for owner, sources in SOURCES.items():
             for s in sources:
                 by_source.setdefault(s, []).append(owner)
         out: dict[str, dict[str, Any]] = {}
+        unmatched: dict[str, str] = {}
         for name in names:
             owners = by_source.get(name, [])
             pname: str | None = (
@@ -509,9 +535,13 @@ class WspxWorkerExtension:
                         pname = cand
                         break
             if pname is None:
+                unmatched[name] = (
+                    f"in {len(owners)} parameters" if owners else "no parameter of its own"
+                )
                 continue
             t = params[pname].detach()
             if t.numel() == 0 or not t.dtype.is_floating_point:
+                unmatched[name] = f"{pname} is {t.dtype}, {t.numel()} elements"
                 continue
             f = t.to(torch.float64)
             out[name] = {
@@ -520,7 +550,7 @@ class WspxWorkerExtension:
                 "abs": float(f.abs().sum()),
                 "numel": int(t.numel()),
             }
-        return out
+        return {"found": out, "unmatched": unmatched}
 
     def wspx_load_report(self) -> dict[str, list[str]]:
         """How this model's weights reach vLLM in an update: loaders given a ``param``
