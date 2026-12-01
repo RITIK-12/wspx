@@ -322,6 +322,7 @@ def probe_inputs(processor: Any, device: torch.device | str) -> dict[str, Any] |
 
 
 CANARY_QUESTION = "Describe the colours and their layout."
+CANARY_REPLY = "The top left quadrant is"
 
 
 def canary_image() -> Any:
@@ -373,7 +374,10 @@ def image_canary(media: Media | None) -> dict[str, Any] | None:
                     {"type": "text", "text": CANARY_QUESTION},
                 ],
             }
-        ]
+        ],
+        # the answer begun: a reasoning model's first token after its turn starts is a fixed
+        # marker whatever the image (seen live: the canary did not move on vision edits)
+        "reply": CANARY_REPLY,
     }
 
 

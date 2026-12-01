@@ -510,7 +510,7 @@ def placebo_delta(
 
 
 def placebo(
-    ctx: OpContext, targets: Any, *, strength: float = 1e-3, seed: int = 0
+    ctx: OpContext, targets: Any, *, strength: float = 0.01, seed: int = 0
 ) -> list[TensorDelta]:
     """A control edit that should not matter: a random direction on each target, of relative
     norm ``strength`` (rank one on matrices). Score it like any edit to see how far noise

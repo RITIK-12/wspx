@@ -167,7 +167,7 @@ EDIT_OPS = {
     "bake_steer": "bake_steer(direction, *, scale, at)",
     "rank_one_write": "rank_one_write(target, *, key, value, cov=None)",
     "transplant": "transplant(targets, *, source='base')",
-    "placebo": "placebo(targets, *, strength=0.001, seed=0)",
+    "placebo": "placebo(targets, *, strength=0.01, seed=0)",
     "fit_write": "fit_write(target, *, inputs, outputs, rank=1, ridge=0.001)",
     "fit_lowrank": "fit_lowrank(targets, *, prompts, completions, rank=4, steps=30, lr=0.001, "
     "decay=0.0001)",

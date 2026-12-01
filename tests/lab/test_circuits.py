@@ -97,3 +97,15 @@ def test_every_exchange_is_kept_and_the_shown_ones_keep_their_end() -> None:
     shown = out["records"][0]["output"]
     assert shown.endswith("the final answer")
     assert len(shown) < 400
+
+
+def test_attention_reads_the_softmax_when_the_module_returns_no_weights(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seen live: Inkling's attention returns no weights, even in eager mode."""
+    from wspx.lab import circuits
+
+    returned = lab.attention([1, 9, 2, 11, 40], layer="L1", top=3).data["patterns"][0]
+    monkeypatch.setattr(circuits, "attention_weights", lambda out: None)
+    read = lab.attention([1, 9, 2, 11, 40], layer="L1", top=3).data["patterns"][0]
+    assert [h["keys"] for h in read["heads"]] == [h["keys"] for h in returned["heads"]]

@@ -126,7 +126,10 @@ CHAT = "What is the capital of France? Answer in one word."
 
 FAMILIES = {
     # what the experiment edited, and the tensors it saw never reach vLLM (marked *)
-    "vision layer scale*": (lambda n: "visual" in n and ("lambda_1" in n or "ls_1" in n), 0.5),
+    "vision layer scale*": (
+        lambda n: "vision" in n and ("lambda" in n or "layer_scale" in n or ".ls_" in n),
+        0.5,
+    ),
     "attention q norm scale*": (lambda n: "q_proj.norm" in n or "q_l2_clip" in n, 0.6),
     "relative position bias norm scale*": (
         lambda n: "relative_position_bias.norm" in n or "rel_l2_clip" in n,
@@ -135,9 +138,9 @@ FAMILIES = {
     "attention sink projection": (lambda n: "sink" in n and "visual" not in n, 1.5),
     "loop message gate": (lambda n: "message_gate" in n, 1.5),
     "value projection": (lambda n: "v_proj" in n and "visual" not in n, 1.5),
-    "router": (lambda n: "router" in n, 1.5),
-    "vision qkv": (lambda n: "visual" in n and ("q_proj" in n or "qkv" in n), 1.5),
-    "vision position embedding": (lambda n: "visual" in n and "position" in n, 1.5),
+    "router": (lambda n: "router" in n or n.endswith("mlp.gate.weight"), 1.5),
+    "vision qkv": (lambda n: "vision" in n and ("q_proj" in n or "qkv" in n), 1.5),
+    "vision position embedding": (lambda n: "vision" in n and "pos" in n, 1.5),
     "projector (merger)": (
         lambda n: "merger" in n or "proj_out" in n or "multi_modal_projector" in n,
         1.3,
@@ -544,7 +547,7 @@ def run(out_path: str) -> None:
         )
         cmp_ = tool("compare with the null band", "compare", {"suite": "facts", "null": 1})
         check("compare runs a null band", "null band (1 placebo" in cmp_.get("summary", ""))
-        tool("placebo", "edit", {"op": "placebo", "args": {"targets": ATTN_OUT, "strength": 0.001}})
+        tool("placebo", "edit", {"op": "placebo", "args": {"targets": ATTN_OUT, "strength": 0.01}})
         tool("check the placebo", "check", {})
         tool("vcs discard", "vcs", {"action": "discard"})
         fl = tool(

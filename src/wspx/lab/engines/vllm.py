@@ -52,11 +52,17 @@ VLLM_PYTHON = os.environ.get("WSPX_VLLM_PYTHON", "/opt/vllm/bin/python")
 READY_TIMEOUT_S = 45 * 60
 AGREEMENT_TOKENS = 16
 AGREEMENT_TOP = 20
-SERVED_MIN_SHIFT = 2e-3
-"""A canary shift (first-token KL from the base) below this cannot tell an edit that reached
-vLLM from one that did not."""
-SERVED_SHARE = 0.25
-"""An edit has reached vLLM when vLLM's canary moved at least this share of transformers'."""
+SERVED_MIN_SHIFT = 0.05
+"""A canary shift (the norm of the change in first-token log-probabilities over the watched
+tokens) below this, or below four times the engines' own noise, cannot tell an edit that
+reached vLLM from one that did not."""
+SERVED_SHARE = 0.5
+"""An edit has reached vLLM when vLLM's canary moved along transformers' change by at least
+this share of it. Seen live: by size alone (KL from the base) two edits vLLM never took
+passed, since vLLM's run-to-run noise was as large as their effect; the noise does not
+point along the edit."""
+SERVED_PROMPTS = 8
+"""Text canary prompts the push check uses (more than the agreement's: a sharper check)."""
 
 # Engine arguments vLLM's own recipes give a model type (``recipes/models/...``).
 RECIPES: dict[str, tuple[list[str], dict[str, str]]] = {
@@ -943,7 +949,7 @@ class VLLMEngine(Engine):
         out: list[tuple[str, list[Prompt]]] = []
         n = self.settings.agreement_prompts
         if n:
-            out.append(("text", agreement_prompts(text, self.ir, n)))
+            out.append(("text", agreement_prompts(text, self.ir, max(n, SERVED_PROMPTS))))
         image = image_canary(text.media)
         if image is not None:
             out.append(("image", [image]))
@@ -974,20 +980,30 @@ class VLLMEngine(Engine):
                 for kind, prompts in self._canaries(text):
                     hf = self._hf_first(text, prompts)
                     watch = sorted({int(i) for row in hf.topk(AGREEMENT_TOP).indices for i in row})
+                    hf_again = self._hf_first(text, prompts)[:, watch].tolist()
+                    vl = self._vl_first(text, prompts, watch)
+                    vl_again = self._vl_first(text, prompts, watch)
+                    # each engine twice on the same weights: how far it moves with no edit
+                    noise = math.sqrt(
+                        float(_shift(vl, vl_again).pow(2).sum()) / 2
+                        + float(_shift(hf[:, watch].tolist(), hf_again).pow(2).sum()) / 2
+                    )
                     ref[kind] = {
                         "prompts": prompts,
                         "watch": watch,
                         "hf": hf[:, watch].tolist(),
-                        "vl": self._vl_first(text, prompts, watch),
+                        "vl": vl,
+                        "noise": noise,
                     }
         finally:
             self.tree.checkout(current)
         self._served_ref = ref
 
     def verify(self, text: Text) -> dict[str, Any] | None:
-        """Whether vLLM took what transformers holds now: on each canary, how far each engine
-        moved from its own base (first-token KL over the watched tokens) and how far apart
-        they are. An edit that moved transformers and not vLLM never reached vLLM."""
+        """Whether vLLM took what transformers holds now. On each canary, each engine's
+        change from its own base in first-token log-probabilities: vLLM's must run along
+        transformers' (``share``, its projection; 1 when it took the edit, 0 when it did
+        not). The KLs from the base and between the engines are reported too."""
         if not self._served_ref:
             return None
         canaries: dict[str, Any] = {}
@@ -1001,18 +1017,25 @@ class VLLMEngine(Engine):
                 served = _mean_kl(ref["vl"], vl)
                 gap = _mean_kl(hf, vl)
                 base_gap = _mean_kl(ref["hf"], ref["vl"])
+                d_hf, d_vl = _shift(ref["hf"], hf), _shift(ref["vl"], vl)
+                size = float(d_hf.norm())
+                share = float(d_vl @ d_hf) / size**2 if size > 0 else math.nan
+                noise = float(ref.get("noise", 0.0))
+                measurable = size >= max(SERVED_MIN_SHIFT, 4 * noise)
                 row = {
                     "staged_kl": round(staged, 6),
                     "served_kl": round(served, 6),
                     "gap": round(gap, 6),
                     "base_gap": round(base_gap, 6),
+                    "shift": round(size, 4),
+                    "share": round(share, 3) if math.isfinite(share) else None,
+                    "noise": round(noise, 4),
+                    "measurable": measurable,
                 }
-                measurable = staged >= max(SERVED_MIN_SHIFT, 3 * base_gap)
-                row["measurable"] = measurable
-                if measurable and served < SERVED_SHARE * staged:
+                if measurable and share < SERVED_SHARE:
                     failed.append(
-                        f"on the {kind} canary transformers moved KL {staged:.3g} from the base "
-                        f"and vLLM {served:.2g}"
+                        f"on the {kind} canary transformers moved {size:.3g} from the base and "
+                        f"vLLM {share:.0%} of that along it (its own noise {noise:.2g})"
                     )
                 elif gap > max(self.settings.max_disagreement, 5 * base_gap):
                     failed.append(
@@ -1405,6 +1428,17 @@ def _io(text: Text, label: str) -> Iterator[None]:
         return
     with io_.using(label):
         yield
+
+
+def _shift(a_rows: Sequence[Sequence[float]], b_rows: Sequence[Sequence[float]]) -> torch.Tensor:
+    """How far first-token log-probabilities moved from ``a`` to ``b``, every row
+    renormalized over its watched tokens, as one vector."""
+    out = []
+    for a, b in zip(a_rows, b_rows, strict=True):
+        ta = torch.nan_to_num(torch.tensor(list(a), dtype=torch.float64), neginf=-60.0, posinf=0.0)
+        tb = torch.nan_to_num(torch.tensor(list(b), dtype=torch.float64), neginf=-60.0, posinf=0.0)
+        out.append((tb - torch.logsumexp(tb, 0)) - (ta - torch.logsumexp(ta, 0)))
+    return torch.cat(out) if out else torch.zeros(0, dtype=torch.float64)
 
 
 def _mean_kl(p_rows: Sequence[Sequence[float]], q_rows: Sequence[Sequence[float]]) -> float:

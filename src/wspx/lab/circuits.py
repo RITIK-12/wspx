@@ -77,6 +77,55 @@ def resolve_site(ir: ModelIR, resolve: Callable[[str], list[Any]], spec: str) ->
     return Site(spec, ir.params[param].module, k, param)
 
 
+class _Softmaxes(torch.overrides.TorchFunctionMode):
+    """The 4-D softmaxes run while a module runs, ``[batch, heads, queries, keys]``: the
+    attention probabilities of an attention that does not return its weights."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[torch.Tensor] = []
+
+    def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        out = func(*args, **(kwargs or {}))
+        name = getattr(func, "__name__", "")
+        if name in ("softmax", "_softmax") and isinstance(out, torch.Tensor) and out.dim() == 4:
+            self.found.append(out.detach())
+        return out
+
+
+@contextlib.contextmanager
+def _softmax_calls(
+    model: torch.nn.Module, modules: list[str]
+) -> Iterator[dict[str, list[torch.Tensor]]]:
+    """Per module call, the last 4-D softmax it ran (its attention probabilities)."""
+    seen: dict[str, list[torch.Tensor]] = {m: [] for m in modules}
+    modes: dict[str, _Softmaxes] = {}
+    handles = []
+    for name in modules:
+        mod = model.get_submodule(name)
+
+        def enter(_m: Any, _a: Any, key: str = name) -> None:
+            mode = _Softmaxes()
+            mode.__enter__()  # type: ignore[no-untyped-call]
+            modes[key] = mode
+
+        def leave(_m: Any, _a: Any, _o: Any, key: str = name) -> None:
+            mode = modes.pop(key, None)
+            if mode is None:
+                return
+            mode.__exit__(None, None, None)  # type: ignore[no-untyped-call]
+            if mode.found:
+                seen[key].append(mode.found[-1])
+
+        handles.append(mod.register_forward_pre_hook(enter))
+        handles.append(mod.register_forward_hook(leave))
+    try:
+        yield seen
+    finally:
+        for h in handles:
+            h.remove()
+
+
 @contextlib.contextmanager
 def _calls(model: torch.nn.Module, modules: list[str]) -> Iterator[dict[str, list[Any]]]:
     """Every output of each module, in call order."""
@@ -212,7 +261,12 @@ def attention_pattern(
     modules = attention_modules(model, ir, i)
     batch = text.batch([prompt], device_of(model))
     ids, mask = batch
-    with torch.no_grad(), _eager(model), _calls(model, modules) as seen:
+    with (
+        torch.no_grad(),
+        _eager(model),
+        _calls(model, modules) as seen,
+        _softmax_calls(model, modules) as softmaxes,
+    ):
         model(
             input_ids=ids,
             attention_mask=mask,
@@ -222,29 +276,30 @@ def attention_pattern(
         )
     tokens = [text.decode([int(t)]) for t in ids[0].tolist()]
     out: list[Pattern] = []
+    runs = 0
     for name in modules:
-        calls = [c for c in seen[name] if attention_weights(c) is not None]
-        if not calls:
-            raise WspxError(
-                f"{name} returned no attention weights, even in eager mode; this model's "
-                "attention does not expose them"
-            )
-        if k > len(calls):
-            raise WspxError(f"L{i} ran {len(calls)} time(s) on this prompt, not {k}")
-        weights = attention_weights(calls[k - 1])
-        assert weights is not None
-        w = weights[0].float()  # (heads, queries, keys)
+        calls = [attention_weights(c) for c in seen[name]]
+        returned = [c for c in calls if c is not None]
+        # an attention that does not return its weights: the softmax it ran (seen live:
+        # Inkling's attention returns none, even in eager mode)
+        found = returned or [s for s in softmaxes[name] if s.shape[-2] == len(tokens)]
+        if not found:
+            continue  # not an attention over the prompt (a gate named like one)
+        runs = max(runs, len(found))
+        if k > len(found):
+            continue
+        w = found[k - 1][0].float()  # (heads, queries, keys)
         q = query if query >= 0 else w.shape[1] + query
         if not 0 <= q < w.shape[1]:
             raise WspxError(f"query {query}: the prompt has {w.shape[1]} positions")
-        offset = w.shape[2] - len(tokens)  # keys a model adds before the prompt (sinks)
+        offset = 0  # keys past the prompt's (sinks appended to the logits) count as the sink
         pattern = Pattern(
             f"L{i}@{k}" if k > 1 else f"L{i}", name, q, tokens[q] if q < len(tokens) else ""
         )
         for h in range(w.shape[0]) if heads is None else heads:
             if not 0 <= h < w.shape[0]:
                 raise WspxError(f"head {h}: {name} has {w.shape[0]} heads")
-            row = w[h, q]
+            row = w[h, q, : len(tokens)]
             total = float(row.sum())
             vals, idx = row.topk(min(top, row.numel()))
             keys = []
@@ -257,6 +312,13 @@ def attention_pattern(
             self_w = float(row[q + offset]) if q + offset < row.numel() else 0.0
             pattern.heads.append(HeadPattern(h, keys, max(0.0, 1.0 - total), entropy, self_w))
         out.append(pattern)
+    if not out:
+        if runs:
+            raise WspxError(f"L{i} ran {runs} time(s) on this prompt, not {k}")
+        raise WspxError(
+            f"no attention in L{i} gave its weights or a softmax over the prompt's keys; this "
+            "model's attention cannot be read this way"
+        )
     return out
 
 
