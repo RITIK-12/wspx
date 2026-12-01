@@ -52,10 +52,10 @@ VLLM_PYTHON = os.environ.get("WSPX_VLLM_PYTHON", "/opt/vllm/bin/python")
 READY_TIMEOUT_S = 45 * 60
 AGREEMENT_TOKENS = 16
 AGREEMENT_TOP = 20
-SERVED_MIN_SHIFT = 0.05
-"""A canary shift (the norm of the change in first-token log-probabilities over the watched
-tokens) below this, or below four times the engines' own noise, cannot tell an edit that
-reached vLLM from one that did not."""
+SERVED_MIN_SHIFT = 0.02
+"""A canary shift (the norm of the change in first-token square-root probabilities over the
+watched tokens) below this, or below four times the engines' own noise, cannot tell an edit
+that reached vLLM from one that did not."""
 SERVED_SHARE = 0.5
 """An edit has reached vLLM when vLLM's canary moved along transformers' change by at least
 this share of it. Seen live: by size alone (KL from the base) two edits vLLM never took
@@ -459,6 +459,8 @@ class VLLMEngine(Engine):
         """Lab tensors whose last push vLLM's reload dropped, and why."""
         self.resets: dict[str, str] = {}
         """Caches the last push reset in vLLM (prefix, multimodal, encoder) and how it went."""
+        self.landed: dict[str, Any] = {}
+        """The last push's edited tensors checked in vLLM's own parameters, and any it lacks."""
         self.proc: subprocess.Popen[bytes] | None = None
         self.log = log
         self.plan = plan
@@ -826,6 +828,7 @@ class VLLMEngine(Engine):
             for group in groups:
                 plain: dict[str, torch.Tensor] = {}
                 stored: dict[str, torch.Tensor] = {}
+                edited = [n for n in group if n in touched]
                 for n in group:
                     shape = self._shape(n)
                     if served is not None and served.quantized(n, shape):
@@ -841,10 +844,21 @@ class VLLMEngine(Engine):
                 as_stored, _ = checkpoint.as_stored(
                     self.src, checkpoint.to_checkpoint(self.model, plain)
                 )
+                if edited:  # what vLLM should hold for the edited plain tensors
+                    mine = {
+                        ck
+                        for n in edited
+                        if n in plain
+                        for ck in checkpoint.names_in_checkpoint(self.model, n, self._shape(n))
+                    }
+                    for ck in mine & set(as_stored):
+                        t = as_stored[ck].detach().to(torch.float64)
+                        sent_digests[ck] = (float(t.sum()), float(t.abs().sum()), int(t.numel()))
                 batch = {**as_stored, **stored}
                 yield {**batch, **self._rest_of_layers(batch)}
 
         sent_groups = [list(g) for g in groups]
+        sent_digests: dict[str, tuple[float, float, int]] = {}
 
         def these(level: Callable[[], list[list[str]]]) -> Callable[[], Chunks]:
             def go() -> Chunks:
@@ -858,6 +872,7 @@ class VLLMEngine(Engine):
 
         more = [these(lambda: outside), these(lambda: list(self._groups))]
         version = self.state_key(state) or f"sync-{len(self.syncs) + 1}"
+        before = self._digests(self._landing_names(touched))
         try:
             sent, used = self.transport.send(
                 self.http, chunks(groups), version, more, lambda need: self._supply(need, state)
@@ -876,6 +891,7 @@ class VLLMEngine(Engine):
         finally:
             release_gpu()
         self._after_update(state)
+        self._check_landed(sent_digests, before, state)
         if used:
             self.with_outside = True
             seen = ", ".join(getattr(self.transport, "reported", [])[:3])
@@ -929,6 +945,70 @@ class VLLMEngine(Engine):
                 f"vLLM did not take the edit to {', '.join(hit[:4])}: its reload loaded none of "
                 f"the tensors sent ({'; '.join(dropped[:3])}), so it would serve the parent's "
                 "weights. Discard the edit, or use engine = 'hf' to test it"
+            )
+
+    def _landing_names(self, touched: set[str]) -> set[str]:
+        """The checkpoint names of the edited tensors vLLM loads as they are (not quantized)."""
+        served = self.tree.served
+        out: set[str] = set()
+        for n in touched:
+            shape = self._shape(n)
+            if served is not None and served.quantized(n, shape):
+                continue
+            out.update(checkpoint.names_in_checkpoint(self.model, n, shape))
+        return out
+
+    def _digests(self, names: set[str]) -> dict[str, dict[str, Any]]:
+        """vLLM's own sums of the parameters these checkpoint tensors fill on their own."""
+        if not names:
+            return {}
+        try:
+            r = self.http.post("/weights/digests", json={"names": sorted(names)})
+            if r.status_code != 200:
+                return {}
+            return dict((r.json() or {}).get("digests") or {})
+        except (httpx.HTTPError, ValueError):
+            return {}
+
+    def _check_landed(
+        self,
+        sent: dict[str, tuple[float, float, int]],
+        before: dict[str, dict[str, Any]],
+        state: TreeState,
+    ) -> None:
+        """Each edited tensor that fills one vLLM parameter: a push that left vLLM's value
+        exactly as it was, though the value sent differs from it, never landed (seen live:
+        Inkling's q and r norm scales and vision layer scales were sent and never landed).
+        Tensors in a fused or quantized parameter are left to the canary."""
+        self.landed = {}
+        names = set(sent) & set(before)
+        if not names:
+            return
+        after = self._digests(names)
+        self._producer_map()
+        assert self._producers is not None
+        missed: list[str] = []
+        for ck, got in after.items():
+            old, want = before.get(ck), sent.get(ck)
+            if old is None or want is None or old.get("param") != got.get("param"):
+                continue
+            unchanged = float(got["sum"]) == float(old["sum"]) and float(got["abs"]) == float(
+                old["abs"]
+            )
+            if not unchanged or _same_digest(want, old):
+                continue  # it moved, or the push asked for what vLLM already held
+            missed.append(f"{ck} (vLLM's {got.get('param', ck)})")
+            producer = self._producers.get(ck)
+            if producer is not None:
+                self.dropped[producer] = ck
+        self.landed = {"checked": len(after), "missed": missed}
+        edited = state.tensors()
+        if any(self._producers.get(m.split(" ")[0]) in edited for m in missed):
+            raise WspxError(
+                "vLLM did not take the edit: its values for "
+                + "; ".join(missed[:4])
+                + " are what they were before the push. It would serve the parent's weights "
+                "there. Discard the edit, or use engine = 'hf' to test it"
             )
 
     def _producer_map(self) -> None:
@@ -1021,7 +1101,11 @@ class VLLMEngine(Engine):
                 size = float(d_hf.norm())
                 share = float(d_vl @ d_hf) / size**2 if size > 0 else math.nan
                 noise = float(ref.get("noise", 0.0))
-                measurable = size >= max(SERVED_MIN_SHIFT, 4 * noise)
+                # an edit's effect must stand out from how far the engines already differ
+                measurable = size >= max(SERVED_MIN_SHIFT, 4 * noise) and staged >= max(
+                    2 * base_gap, 0.005
+                )
+                apart = gap - base_gap
                 row = {
                     "staged_kl": round(staged, 6),
                     "served_kl": round(served, 6),
@@ -1032,10 +1116,13 @@ class VLLMEngine(Engine):
                     "noise": round(noise, 4),
                     "measurable": measurable,
                 }
-                if measurable and share < SERVED_SHARE:
+                # both signs of a push vLLM did not take: the engines drift apart by half the
+                # edit's effect or more, and vLLM did not move along it
+                if measurable and apart > 0.5 * staged and share < SERVED_SHARE:
                     failed.append(
-                        f"on the {kind} canary transformers moved {size:.3g} from the base and "
-                        f"vLLM {share:.0%} of that along it (its own noise {noise:.2g})"
+                        f"on the {kind} canary transformers moved KL {staged:.3g} from the base, "
+                        f"the engines are {gap:.3g} apart ({base_gap:.2g} on the base) and vLLM "
+                        f"moved {share:.0%} of the way along the edit"
                     )
                 elif gap > max(self.settings.max_disagreement, 5 * base_gap):
                     failed.append(
@@ -1048,6 +1135,7 @@ class VLLMEngine(Engine):
             "weights": self.weights(),
             "ok": ok,
             "canaries": canaries,
+            "landed": dict(self.landed),
             "message": ""
             if ok
             else "vLLM does not serve these weights as transformers holds them: "
@@ -1430,14 +1518,26 @@ def _io(text: Text, label: str) -> Iterator[None]:
         yield
 
 
+def _same_digest(sent: tuple[float, float, int], held: dict[str, Any]) -> bool:
+    """Whether vLLM's parameter already holds the value sent, to bf16's precision."""
+    if int(held.get("numel", -1)) != sent[2]:
+        return False
+    scale = max(abs(sent[1]), 1e-12)
+    tol = 8e-3 * scale + 1e-6
+    return abs(float(held["abs"]) - sent[1]) <= tol and abs(float(held["sum"]) - sent[0]) <= tol
+
+
 def _shift(a_rows: Sequence[Sequence[float]], b_rows: Sequence[Sequence[float]]) -> torch.Tensor:
-    """How far first-token log-probabilities moved from ``a`` to ``b``, every row
-    renormalized over its watched tokens, as one vector."""
+    """How far the first-token distribution moved from ``a`` to ``b`` (log-probabilities over
+    the watched tokens, each row renormalized), as the change in square-root probabilities:
+    the likely tokens carry it, not the tail's large swings in log-probability."""
     out = []
     for a, b in zip(a_rows, b_rows, strict=True):
         ta = torch.nan_to_num(torch.tensor(list(a), dtype=torch.float64), neginf=-60.0, posinf=0.0)
         tb = torch.nan_to_num(torch.tensor(list(b), dtype=torch.float64), neginf=-60.0, posinf=0.0)
-        out.append((tb - torch.logsumexp(tb, 0)) - (ta - torch.logsumexp(ta, 0)))
+        pa = (ta - torch.logsumexp(ta, 0)).exp().sqrt()
+        pb = (tb - torch.logsumexp(tb, 0)).exp().sqrt()
+        out.append(pb - pa)
     return torch.cat(out) if out else torch.zeros(0, dtype=torch.float64)
 
 

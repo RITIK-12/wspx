@@ -55,7 +55,9 @@ def test_an_edit_vllm_takes_passes_the_canary_on_vllm_itself(tmp_path: Path) -> 
 
 
 def test_an_edit_vllm_drops_is_refused_and_check_says_so(tmp_path: Path) -> None:
+    """The canary on vLLM itself catches it, where vLLM cannot report its own values."""
     lab, worker, _ = vllm_lab(tmp_path, agreement_prompts=2)
+    worker.digests = False
     lab.engine.transport = DroppingTransport(worker, "lm_head")  # type: ignore[attr-defined]
     lab.edit.scale("lm_head.weight", factor=8.0)
     report = lab.check()
@@ -67,6 +69,39 @@ def test_an_edit_vllm_drops_is_refused_and_check_says_so(tmp_path: Path) -> None
         lab.complete(PROMPTS, max_tokens=2)  # what a run script's eval calls
     lab.discard()  # back at the base, which vLLM holds: served again
     lab.generate(PROMPTS, max_tokens=2)
+
+
+def test_an_edit_whose_values_vllm_never_took_fails_the_push(tmp_path: Path) -> None:
+    """vLLM's own value of each edited tensor, before and after the push: one it left as it
+    was never landed, whatever the canary says (seen live: the q/r norm scales)."""
+    lab, worker, _ = vllm_lab(tmp_path, agreement_prompts=0)
+    lab.engine.transport = DroppingTransport(worker, "layers.1.mlp.down")  # type: ignore[attr-defined]
+    lab.edit.scale("L1.mlp.down", factor=2.0)
+    with pytest.raises(
+        WspxError, match=r"did not take the edit: its values for .*layers\.1\.mlp\.down"
+    ):
+        lab.generate(PROMPTS, max_tokens=2)
+    lab.discard()
+    lab.generate(PROMPTS, max_tokens=2)  # vLLM holds the parent there: fine
+
+
+def test_an_edit_vllm_took_is_checked_in_its_own_values(tmp_path: Path) -> None:
+    lab, _worker, _ = vllm_lab(tmp_path, agreement_prompts=0)
+    lab.edit.scale("L1.mlp.down", factor=2.0)
+    lab.generate(PROMPTS, max_tokens=2)
+    landed = lab.engine.landed  # type: ignore[attr-defined]
+    assert landed["checked"] >= 1, landed
+    assert landed["missed"] == [], landed
+
+
+def test_a_push_of_what_vllm_already_holds_is_not_a_dropped_edit() -> None:
+    from wspx.lab.engines.vllm import _same_digest
+
+    held = {"sum": 1.0, "abs": 10.0, "numel": 4}
+    assert _same_digest((1.0, 10.0, 4), held)
+    assert _same_digest((1.02, 10.05, 4), held)  # bf16 rounding of what was sent
+    assert not _same_digest((1.0, 20.0, 4), held)  # a scale by two
+    assert not _same_digest((1.0, 10.0, 8), held)  # another shape (a padded vocabulary)
 
 
 def test_a_module_the_reload_dropped_fails_the_push(tmp_path: Path) -> None:
@@ -180,3 +215,15 @@ def test_vcs_diff_shows_behaviour_on_a_vllm_lab(tmp_path: Path) -> None:
     lab.test("canary")
     text = lab.diff("HEAD~1", "HEAD").summary
     assert "canary" in text, text
+
+
+def test_the_canary_shift_is_carried_by_likely_tokens_not_the_tail() -> None:
+    """Seen live: in log-probabilities the tail's swings set the direction, and an expert
+    edit vLLM took read as moving a third of the way along transformers' change."""
+    from wspx.lab.engines.vllm import _shift
+
+    base = [[-0.1, -2.5, -30.0, -45.0]]
+    tail = _shift(base, [[-0.1, -2.5, -15.0, -50.0]])  # only unlikely tokens move
+    head = _shift(base, [[-0.4, -1.3, -30.0, -45.0]])  # the answer itself moves
+    assert float(tail.norm()) < 1e-3
+    assert float(head.norm()) > 0.05

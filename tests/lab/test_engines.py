@@ -37,6 +37,8 @@ class FakeWorker:
         self.model = copy.deepcopy(model)
         self.text = Text()
         self.requests: list[dict[str, Any]] = []
+        self.digests = True
+        """Whether it reports its parameters' values (the extension's ``wspx_digests``)."""
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -68,6 +70,19 @@ class FakeWorker:
             ]
             lines.append(json.dumps({"done": True, "seconds": 0.01}))
             return httpx.Response(200, content="\n".join(lines).encode())
+        if path == "/weights/digests" and self.digests:
+            state = self.model.state_dict()
+            out = {}
+            for name in json.loads(request.content)["names"]:
+                if name in state:
+                    t = state[name].detach().to(torch.float64)
+                    out[name] = {
+                        "param": name,
+                        "sum": float(t.sum()),
+                        "abs": float(t.abs().sum()),
+                        "numel": t.numel(),
+                    }
+            return httpx.Response(200, json={"digests": out})
         return httpx.Response(404, json={"detail": path})
 
 

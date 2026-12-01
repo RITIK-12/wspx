@@ -478,6 +478,50 @@ class WspxWorkerExtension:
         """What the last update did: tensors sent, and modules sent tensors that loaded none."""
         return dict(LAST)
 
+    def wspx_digests(self, names: list[str]) -> dict[str, dict[str, Any]]:
+        """For each checkpoint tensor that fills one vLLM parameter on its own: that
+        parameter's sum, sum of magnitudes and size now, so the lab can check the value it
+        pushed is the value vLLM runs on."""
+        import torch
+
+        runner = getattr(self, "model_runner", None)
+        model = getattr(runner, "model", None)
+        if model is None:
+            return {}
+        params = dict(model.named_parameters())
+        by_source: dict[str, list[str]] = {}
+        for owner, sources in SOURCES.items():
+            for s in sources:
+                by_source.setdefault(s, []).append(owner)
+        out: dict[str, dict[str, Any]] = {}
+        for name in names:
+            owners = by_source.get(name, [])
+            pname: str | None = (
+                owners[0] if len(owners) == 1 and SOURCES.get(owners[0]) == {name} else None
+            )
+            if pname is None:  # loaded past the loaders (a vision tower): by its name
+                for cand in (
+                    name,
+                    name.removeprefix("model."),
+                    name.replace("model.visual.", "visual.", 1),
+                ):
+                    if cand in params:
+                        pname = cand
+                        break
+            if pname is None:
+                continue
+            t = params[pname].detach()
+            if t.numel() == 0 or not t.dtype.is_floating_point:
+                continue
+            f = t.to(torch.float64)
+            out[name] = {
+                "param": pname,
+                "sum": float(f.sum()),
+                "abs": float(f.abs().sum()),
+                "numel": int(t.numel()),
+            }
+        return out
+
     def wspx_load_report(self) -> dict[str, list[str]]:
         """How this model's weights reach vLLM in an update: loaders given a ``param``
         argument, plain modules kept out of the reload, and modules an update cannot reach."""

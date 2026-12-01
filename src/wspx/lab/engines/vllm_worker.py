@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import inspect
 import io
 import json
 import math
@@ -318,6 +319,23 @@ def build_app(engine_argv: list[str], token: str) -> Any:
                 with contextlib.suppress(Exception):
                     await fn()
         return {"ok": True, "sleeping": False}
+
+    @app.post("/weights/digests")
+    async def digests(request: Request) -> dict[str, Any]:
+        """vLLM's own values of the parameters some checkpoint tensors fill (their sums)."""
+        body = await request.json()
+        e = engine()
+        is_sleeping = getattr(e, "is_sleeping", None)
+        asleep = is_sleeping() if is_sleeping is not None else False
+        if inspect.isawaitable(asleep):
+            asleep = await asleep
+        if asleep:
+            return {"digests": {}, "error": "asleep: its weights wait in host memory"}
+        try:
+            out = await e.collective_rpc("wspx_digests", args=(list(body.get("names", [])),))
+        except Exception as exc:
+            return {"digests": {}, "error": f"{type(exc).__name__}: {exc}"[:300]}
+        return {"digests": out[0] if out else {}}
 
     @app.get("/weights/incomplete")
     async def incomplete() -> dict[str, Any]:
