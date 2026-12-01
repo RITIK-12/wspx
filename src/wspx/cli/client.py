@@ -143,6 +143,55 @@ class Control:
         data: dict[str, Any] = self._req("POST", f"/api/sessions/{sid}/{action}", json=body)
         return data
 
+    def update(self, sid: str, **changes: Any) -> dict[str, Any]:
+        data: dict[str, Any] = self._req("PATCH", f"/api/sessions/{sid}", json=changes)
+        return data
+
+    def export(self, sid: str, **body: Any) -> dict[str, Any]:
+        data: dict[str, Any] = self._req("POST", f"/api/sessions/{sid}/exports", json=body)
+        return data
+
+    def exports(self, sid: str) -> list[dict[str, Any]]:
+        data: list[dict[str, Any]] = self._req("GET", f"/api/sessions/{sid}/exports")["exports"]
+        return data
+
+    def download(self, sid: str, name: str, file: str, dest: Path) -> int:
+        """Stream one exported file to ``dest``; returns its size."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        size = 0
+        try:
+            with self.client.stream("GET", f"/api/exports/{sid}/{name}/{file}") as r:
+                if r.status_code >= 400:
+                    r.read()
+                    raise WspxError(f"{file}: {r.text[:300]}")
+                with dest.open("wb") as fh:
+                    for chunk in r.iter_bytes(1 << 20):
+                        fh.write(chunk)
+                        size += len(chunk)
+        except httpx.HTTPError as exc:
+            raise WspxError(f"cannot reach the control plane at {self.url}: {exc}") from exc
+        return size
+
+    def labels(self) -> list[dict[str, Any]]:
+        data: list[dict[str, Any]] = self._req("GET", "/api/labels")["labels"]
+        return data
+
+    def set_labels(self, suite: str, text: str) -> dict[str, Any]:
+        data: dict[str, Any] = self._req(
+            "PUT",
+            f"/api/labels/{suite}",
+            content=text.encode(),
+            headers={"content-type": "text/plain"},
+        )
+        return data
+
+    def delete_labels(self, suite: str) -> bool:
+        return bool(self._req("DELETE", f"/api/labels/{suite}")["deleted"])
+
+    def post_run(self, sid: str, run: dict[str, Any]) -> dict[str, Any]:
+        data: dict[str, Any] = self._req("POST", f"/api/sessions/{sid}/runs", json=run)
+        return data
+
     def keys(self) -> dict[str, Any]:
         data: dict[str, Any] = self._req("GET", "/api/keys")["keys"]
         return data

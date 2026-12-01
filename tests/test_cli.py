@@ -198,9 +198,14 @@ def test_every_tool_is_a_command_with_every_argument() -> None:
     from wspx.tools import TOOLS
 
     commands = {c.name or c.callback.__name__: c.callback for c in main.app.registered_commands}  # type: ignore[union-attr]
+    for g in main.app.registered_groups:  # `wspx export` is a group with subcommands
+        callback = g.typer_instance.registered_callback if g.typer_instance else None
+        if g.name and callback is not None and callback.callback is not None:
+            commands.setdefault(g.name, callback.callback)
     assert set(TOOLS) <= set(commands)
-    # vcs maps its arguments onto positionals and options per action; grep spells `in` --in
-    mapped = {"vcs": set(), "grep": {"in"}, "activations": {"in"}}
+    # vcs maps its arguments onto positionals and options per action; grep spells `in` --in;
+    # export names its output (--name) instead of a path
+    mapped = {"vcs": set(), "grep": {"in"}, "activations": {"in"}, "export": {"path"}}
     for name, spec in TOOLS.items():
         fields = {f.alias or k for k, f in spec.args.model_fields.items()}
         params = set(inspect.signature(commands[name]).parameters)

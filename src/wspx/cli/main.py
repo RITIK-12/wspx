@@ -31,10 +31,23 @@ limits_app = typer.Typer(
     invoke_without_command=True,
 )
 hook_app = typer.Typer(help="Hook adapters for external agents.", no_args_is_help=True)
+evals_app = typer.Typer(
+    help="Suite labels kept outside the lab, and results from scorers.", no_args_is_help=True
+)
+labels_app = typer.Typer(
+    help="Labels the control plane holds (the lab never sees them).", no_args_is_help=True
+)
+evals_app.add_typer(labels_app, name="labels")
+export_app = typer.Typer(
+    help="Export the working tree or a commit (outside the lab), and download exports.",
+    invoke_without_command=True,
+)
 sessions_app = typer.Typer(
     help="This project's sessions, and their full records.", invoke_without_command=True
 )
 app.add_typer(sessions_app, name="sessions")
+app.add_typer(evals_app, name="evals")
+app.add_typer(export_app, name="export")
 app.add_typer(keys_app, name="keys")
 app.add_typer(limits_app, name="limits")
 app.add_typer(hook_app, name="hook")
@@ -305,6 +318,16 @@ def new(
         str | None,
         typer.Option("--grace", help="Release the GPU after this long idle, e.g. 5m."),
     ] = None,
+    name: Annotated[str, typer.Option("--name", help="A name for the session.")] = "",
+    experiment: Annotated[
+        str,
+        typer.Option("--experiment", help="The experiment it belongs to (the UI groups by it)."),
+    ] = "",
+    tag: Annotated[list[str] | None, typer.Option("--tag", help="A tag (repeatable).")] = None,
+    hours: Annotated[
+        float | None,
+        typer.Option("--hours", help="The driver's wall-clock time: it is resumed until then."),
+    ] = None,
 ) -> None:
     """Start a session. Inside a project, wspx.toml supplies the defaults and the lab gets its files."""
     from wspx.config import WspxConfig
@@ -350,6 +373,10 @@ def new(
             max_lab_s=(
                 _duration(max_gpu_time, "--max-gpu-time") if max_gpu_time else cfg.lab.max_gpu_time
             ),
+            name=name,
+            experiment=experiment,
+            tags=tag or [],
+            hours=hours,
         )
     except WspxError as exc:
         _fail(exc)
@@ -386,10 +413,179 @@ def sessions(
     current = cli_config.load().current(_project_root())
     for r in sorted(rows, key=lambda r: r.get("created", 0)):
         mark = "*" if r["id"] == current else " "
+        label = r.get("name") or ""
         typer.echo(
             f"{mark} {r['id']}  {r['status']:<8} {r['tier']:<5} {r.get('project') or '-':<16} "
             f"{r['model']}  {r.get('driver') or ''}"
+            + (f"  “{label}”" if label else "")
+            + (f"  [{r['experiment']}]" if r.get("experiment") else "")
         )
+
+
+@sessions_app.command("rename")
+def sessions_rename(
+    name: Annotated[str, typer.Argument(help="The new name.")],
+    session: Session = None,
+    experiment: Annotated[
+        str | None, typer.Option("--experiment", help="The experiment it belongs to.")
+    ] = None,
+) -> None:
+    """Name a session (and set its experiment)."""
+    changes: dict[str, Any] = {"name": name}
+    if experiment is not None:
+        changes["experiment"] = experiment
+    try:
+        r = _control().update(_session(session), **changes)
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(f"{r['id']}: {r['name']}" + (f" · {r['experiment']}" if r.get("experiment") else ""))
+
+
+@sessions_app.command("tag")
+def sessions_tag(
+    tags: Annotated[list[str], typer.Argument(help="Tags to add (or remove with --rm).")],
+    session: Session = None,
+    rm: Annotated[bool, typer.Option("--rm", help="Remove these tags.")] = False,
+) -> None:
+    """Tag a session."""
+    try:
+        control = _control()
+        sid = _session(session)
+        have = set(control.session(sid).get("tags") or [])
+        have = have - set(tags) if rm else have | set(tags)
+        r = control.update(sid, tags=sorted(have))
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(f"{r['id']}: {', '.join(r['tags']) or '(no tags)'}")
+
+
+@sessions_app.command("continue")
+def sessions_continue(
+    session: Annotated[
+        str | None, typer.Argument(help="Session id (default: the current one).")
+    ] = None,
+    start: Annotated[
+        str | None,
+        typer.Option("--from", help="Continue from this commit (on a branch of its own)."),
+    ] = None,
+    hours: Annotated[
+        float | None,
+        typer.Option(
+            "--hours", help="More time: raises the GPU cap and sets the driver's deadline."
+        ),
+    ] = None,
+    driver: Annotated[str | None, typer.Option("--driver", "-d", help="Another driver.")] = None,
+    refresh: Annotated[
+        bool, typer.Option("--refresh/--no-refresh", help="Upload the project's files again.")
+    ] = True,
+    task: Annotated[str | None, typer.Option("--task", help="A new task for the driver.")] = None,
+) -> None:
+    """Keep going in the same session: its commits, evals and traces stay one timeline, and
+    the driver starts again with the previous run's final report."""
+    from wspx.project import Project
+
+    try:
+        control = _control()
+        sid = _session(session)
+        snapshot = None
+        project = Project.find() if refresh else None
+        if project is not None:
+            snapshot, chunks, sent = control.upload_files(project)
+            if chunks:
+                typer.echo(f"uploaded {chunks} changed chunk(s), {sent / 2**20:.1f} MB")
+        out = control.action(
+            sid,
+            "continue",
+            **{"from": start},
+            hours=hours,
+            driver=driver,
+            snapshot=snapshot,
+            task=task,
+        )
+    except WspxError as exc:
+        _fail(exc)
+        return
+    r = out["session"]
+    typer.echo(f"{r['id']} continues ({r['status']}), driven by {r.get('driver') or 'nobody'}")
+
+
+@sessions_app.command("fork")
+def sessions_fork(
+    session: Annotated[
+        str | None, typer.Argument(help="Session id (default: the current one).")
+    ] = None,
+    start: Annotated[str, typer.Option("--from", help="The commit the child starts at.")] = "HEAD",
+    name: Annotated[str, typer.Option("--name", help="The child's name.")] = "",
+    driver: Annotated[str | None, typer.Option("--driver", "-d", help="Another driver.")] = None,
+) -> None:
+    """A child session on a new branch at a commit, linked to its parent."""
+    try:
+        out = _control().action(
+            _session(session), "fork", **{"from": start}, name=name, driver=driver
+        )
+    except WspxError as exc:
+        _fail(exc)
+        return
+    r = out["session"]
+    typer.echo(f"forked {r['parent']} at {start} into {r['id']} (branch {r['branch']})")
+
+
+@labels_app.command("set")
+def labels_set(
+    suite: Annotated[str, typer.Argument(help="The suite (its name in the project).")],
+    file: Annotated[
+        Path, typer.Argument(help='JSONL rows of {"id", "label"}, or one JSON object id → label.')
+    ],
+) -> None:
+    """Give the control plane a suite's labels. Benchmarks with labels = "external" are
+    graded against them; the lab, and so any script, never sees them."""
+    try:
+        out = _control().set_labels(suite, file.read_text())
+    except (WspxError, OSError) as exc:
+        _fail(WspxError(str(exc)))
+        return
+    typer.echo(f"{out['suite']}: {out['items']} label(s) kept")
+
+
+@labels_app.command("list")
+def labels_list() -> None:
+    """Suites whose labels the control plane holds (counts only)."""
+    try:
+        rows = _control().labels()
+    except WspxError as exc:
+        _fail(exc)
+        return
+    for r in rows:
+        typer.echo(f"{r['suite']:<32} {r['items']} item(s)")
+
+
+@labels_app.command("rm")
+def labels_rm(suite: Annotated[str, typer.Argument()]) -> None:
+    try:
+        gone = _control().delete_labels(suite)
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(f"{suite}: {'removed' if gone else 'had no labels'}")
+
+
+@evals_app.command("post")
+def evals_post(
+    file: Annotated[
+        Path,
+        typer.Argument(help="A run as JSON: suite, tree, checks [{item, passed, score?, group?}]."),
+    ],
+    session: Session = None,
+) -> None:
+    """Send results from a scorer outside wspx; they show in the Evals tab."""
+    try:
+        out = _control().post_run(_session(session), json.loads(file.read_text()))
+    except (WspxError, OSError, json.JSONDecodeError) as exc:
+        _fail(WspxError(str(exc)))
+        return
+    typer.echo(f"posted {out['id']}: {out['passed']}/{out['n']}")
 
 
 @sessions_app.command("export")
@@ -642,10 +838,39 @@ def check(
 def run_suites(
     suite: Annotated[str | None, typer.Argument()] = None,
     session: Session = None,
-    vs: Annotated[str | None, typer.Option("--vs")] = None,
+    vs: Annotated[
+        str | None, typer.Option("--vs", help="base, parent, a commit or a branch.")
+    ] = None,
+    size: Annotated[
+        str | None, typer.Option("--size", help="small, subset, full or a number.")
+    ] = None,
+    samples: Annotated[int | None, typer.Option("--samples", help="Answers per item.")] = None,
+    null: Annotated[int, typer.Option("--null", help="Placebo edits for the noise band.")] = 0,
 ) -> None:
-    """Run suites (paired against --vs)."""
-    _tool(session, "test", {"suite": suite, "vs": vs})
+    """Run suites (paired against --vs; --null N adds the noise band)."""
+    _tool(
+        session,
+        "test",
+        {"suite": suite, "vs": vs, "size": size, "samples": samples, "null": null or None},
+    )
+
+
+@app.command()
+def compare(
+    suite: Annotated[str, typer.Argument()],
+    session: Session = None,
+    a: Annotated[str | None, typer.Option("--a", help="Default: the working tree.")] = None,
+    b: Annotated[str | None, typer.Option("--b", help="Default: the parent.")] = None,
+    size: Annotated[str | None, typer.Option("--size")] = None,
+    samples: Annotated[int | None, typer.Option("--samples")] = None,
+    null: Annotated[int, typer.Option("--null", help="Placebo edits for the noise band.")] = 0,
+) -> None:
+    """Paired comparison of two weight states on a suite, with the null band."""
+    _tool(
+        session,
+        "compare",
+        {"suite": suite, "a": a, "b": b, "size": size, "samples": samples, "null": null or None},
+    )
 
 
 @app.command()
@@ -708,32 +933,191 @@ def vcs(
     _tool(session, "vcs", args)
 
 
-@app.command()
+@export_app.callback()
 def export(
-    kind: Annotated[str, typer.Argument(help="merged, peft, gguf or bundle")],
-    path: Annotated[str, typer.Argument()],
+    ctx: typer.Context,
+    kind: Annotated[
+        str, typer.Option("--kind", "-k", help="patch (default), merged, peft, gguf or bundle")
+    ] = "patch",
+    name: Annotated[str | None, typer.Option("--name", help="The export's name.")] = None,
+    rev: Annotated[
+        str,
+        typer.Option("--rev", help="HEAD (the working tree, staged patches included) or a commit."),
+    ] = "HEAD",
     session: Session = None,
+    hf_repo: Annotated[
+        str | None,
+        typer.Option("--hf-repo", help="Also push it to this Hugging Face repo (owner/name)."),
+    ] = None,
+    public: Annotated[
+        bool, typer.Option("--public", help="Create the Hub repo public (default private).")
+    ] = False,
+    yes: Annotated[
+        str | None,
+        typer.Option("--confirm", help="The repo name again, to push without the prompt."),
+    ] = None,
     base_model: Annotated[
         str | None, typer.Option("--base-model", help="peft: the base model id to record.")
     ] = None,
     max_rank: Annotated[int, typer.Option("--max-rank", help="peft: the highest LoRA rank.")] = 64,
 ) -> None:
-    """Export the working tree."""
-    _tool(
-        session,
-        "export",
-        {"kind": kind, "path": path, "base_model": base_model, "max_rank": max_rank},
+    """Export outside the lab, onto the exports volume (and the Hub with --hf-repo)."""
+    if ctx.invoked_subcommand is not None:
+        return
+    confirm = yes
+    if hf_repo and confirm is None:
+        confirm = typer.prompt(
+            f"Type the repo name to push to {hf_repo} ({'public' if public else 'private'})"
+        )
+    try:
+        out = _control().export(
+            _session(session),
+            kind=kind,
+            name=name,
+            rev=rev,
+            hf_repo=hf_repo,
+            private=not public,
+            confirm=confirm,
+            base_model=base_model,
+            max_rank=max_rank,
+        )
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(out.get("summary", ""))
+    if not out.get("ok", True):
+        raise typer.Exit(1)
+
+
+@export_app.command("get")
+def export_get(
+    name: Annotated[str, typer.Argument(help="The export's name (`wspx export list`).")],
+    out: Annotated[Path, typer.Option("--out", "-o", help="Folder to write into.")] = Path("."),
+    session: Session = None,
+) -> None:
+    """Download an export, streamed file by file."""
+    try:
+        control = _control()
+        sid = _session(session)
+        found = next((e for e in control.exports(sid) if e.get("name") == name), None)
+        if found is None:
+            raise WspxError(f"{sid} has no export named {name}")
+        total = 0
+        for f in found.get("files") or []:
+            total += control.download(sid, name, f, out / name / f)
+            typer.echo(f"  {f}")
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(f"wrote {out / name}/ ({total / 2**20:.1f} MB)")
+
+
+@export_app.command("list")
+def export_list(session: Session = None) -> None:
+    """This session's exports."""
+    try:
+        rows = _control().exports(_session(session))
+    except WspxError as exc:
+        _fail(exc)
+        return
+    for e in rows:
+        hub = f"  {e['hf']['url']}" if e.get("hf") else ""
+        typer.echo(
+            f"{e['name']:<32} {e.get('kind', ''):<7} {(e.get('bytes') or 0) / 2**20:9.1f} MB{hub}"
+        )
+
+
+@app.command("apply")
+def apply_cmd(
+    base: Annotated[Path, typer.Argument(help="The base checkpoint folder.")],
+    patch: Annotated[
+        Path, typer.Argument(help="A patch export (manifest.json and patch.safetensors).")
+    ],
+    out: Annotated[Path, typer.Argument(help="Folder to write the patched checkpoint into.")],
+) -> None:
+    """Write the base checkpoint with a patch in it (each patched tensor's hash checked)."""
+    try:
+        from wspx.lab.export import apply_patch
+    except ImportError:
+        _fail(WspxError("wspx apply needs torch and safetensors: pip install 'wspx[lab]'"))
+        return
+    try:
+        info = apply_patch(base, patch, out)
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(
+        f"wrote {info['path']}: {info['tensors']} tensor(s) patched in {info['shards']} shard(s)"
     )
 
 
 @app.command()
 def run(
-    script: Annotated[str, typer.Argument()],
+    script: Annotated[str | None, typer.Argument()] = None,
     args: Annotated[list[str] | None, typer.Argument(help="Passed to the script.")] = None,
     session: Session = None,
+    output: Annotated[
+        str | None, typer.Option("--output", help="Read a page of an earlier run's saved output.")
+    ] = None,
+    page: Annotated[int, typer.Option("--page", help="With --output: the page, from 1.")] = 1,
 ) -> None:
-    """Run a script in the lab with the SDK preloaded."""
+    """Run a script in the lab with the SDK preloaded (or page through a saved output)."""
+    if output:
+        _tool(session, "run", {"output": output, "page": page})
+        return
     _tool(session, "run", {"script": script, "args": args or []})
+
+
+@app.command()
+def attention(
+    prompt: Annotated[str, typer.Argument(help="Text, or a JSON prompt.")],
+    layer: Annotated[str, typer.Option("--layer", help="L9, or L9@2 for its second pass.")],
+    session: Session = None,
+    heads: Annotated[list[int] | None, typer.Option("--head", help="A head (repeatable).")] = None,
+    query: Annotated[
+        int, typer.Option("--query", help="Query position (negative from the end).")
+    ] = -1,
+    top: Annotated[int, typer.Option("--top", help="Keys per head.")] = 5,
+) -> None:
+    """Attention patterns on one pass of a layer."""
+    _tool(
+        session,
+        "attention",
+        {"prompt": prompt, "layer": layer, "heads": heads, "query": query, "top": top},
+    )
+
+
+@app.command()
+def patch(
+    prompt: Annotated[str, typer.Argument(help="Text, or a JSON prompt.")],
+    source: Annotated[
+        str, typer.Option("--source", help="e.g. resid.L6@1 or L6@1.self_attn.q_proj")
+    ],
+    target: Annotated[str, typer.Option("--target", help="e.g. L6@3.self_attn.q_proj")],
+    session: Session = None,
+    source_prompt: Annotated[
+        str | None, typer.Option("--source-prompt", help="Take the source from this prompt.")
+    ] = None,
+    positions: Annotated[
+        list[int] | None, typer.Option("--position", help="A position (repeatable).")
+    ] = None,
+    token: Annotated[str | None, typer.Option("--token", help="Report this token's log p.")] = None,
+    top: Annotated[int, typer.Option("--top")] = 5,
+) -> None:
+    """Activation patching: replace one site's output with another's."""
+    _tool(
+        session,
+        "patch",
+        {
+            "prompt": prompt,
+            "source": source,
+            "target": target,
+            "source_prompt": source_prompt,
+            "positions": positions,
+            "token": token,
+            "top": top,
+        },
+    )
 
 
 @app.command()
@@ -1005,7 +1389,10 @@ def mcp() -> None:
     control = Control(cfg.url, cfg.token)
     root = _project_root()
 
-    def call(session: str | None, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def call(
+        session: str | None, name: str, args: dict[str, Any], meta: Any = None
+    ) -> dict[str, Any]:
+        del meta
         sid = session or cfg.current(root)
         try:
             return {**control.tool(sid, name, args), "session": sid}
@@ -1013,6 +1400,51 @@ def mcp() -> None:
             return {"summary": str(exc), "ok": False}
 
     run_stdio(call, fetch=control.attachment)
+
+
+@hook_app.command("claude-code")
+def hook_claude_code() -> None:
+    """Forward a Claude Code hook payload (stdin) to the wspx trace, with the agent's messages
+    since the last hook read from its transcript (text, thinking, tool calls and usage)."""
+    cfg = cli_config.load()
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        transcript = payload.get("transcript_path")
+        if transcript:
+            payload["assistant"] = _transcript_tail(Path(transcript))
+            payload["_wspx_transcript"] = True
+        if cfg.url and cfg.token:
+            Control(cfg.url, cfg.token).ingest(
+                "claude-code", payload, cfg.current(_project_root()) or None
+            )
+    except (WspxError, json.JSONDecodeError, OSError):
+        pass  # a hook must never break the agent; the call log stays authoritative
+
+
+def _transcript_tail(path: Path) -> list[dict[str, Any]]:
+    """Assistant lines of a Claude Code transcript written since the last hook read it."""
+    offsets_file = cli_config.path().parent / "hook-offsets.json"
+    try:
+        offsets = json.loads(offsets_file.read_text())
+    except (OSError, json.JSONDecodeError):
+        offsets = {}
+    start = int(offsets.get(str(path), 0))
+    with path.open("rb") as fh:
+        fh.seek(start)
+        data = fh.read()
+    end = data.rfind(b"\n") + 1
+    offsets[str(path)] = start + end
+    offsets_file.parent.mkdir(parents=True, exist_ok=True)
+    offsets_file.write_text(json.dumps(offsets))
+    out = []
+    for raw in data[:end].splitlines():
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            continue
+        if line.get("type") in ("assistant", "user"):
+            out.append(line)
+    return out[-200:]
 
 
 @hook_app.command("codex")

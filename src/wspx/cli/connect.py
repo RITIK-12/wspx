@@ -36,19 +36,20 @@ def claude(url: str, token: str, session: str, *, project: Path) -> list[str]:
     done.append("registered the wspx MCP server")
     settings = project / ".claude" / "settings.json"
     data = json.loads(settings.read_text()) if settings.exists() else {}
-    hook: dict[str, Any] = {
-        "type": "http",
-        "url": f"{url.rstrip('/')}/api/ingest/claude-code?session={session}",
-        "headers": {"Authorization": f"Bearer {token}"},
-    }
+    # a command hook: `wspx hook claude-code` reads the agent's transcript, so its messages,
+    # reasoning and token use reach the trace as turns (an HTTP hook carries only the event)
+    hook: dict[str, Any] = {"type": "command", "command": "wspx hook claude-code"}
     hooks = data.setdefault("hooks", {})
+    ingest = f"{url.rstrip('/')}/api/ingest/claude-code"
     for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"):
-        entries = hooks.setdefault(event, [])
-        if not any(
-            h.get("hooks", [{}])[0].get("url", "").startswith(hook["url"].split("?")[0])
-            for h in entries
-        ):
+        entries = [
+            h
+            for h in hooks.setdefault(event, [])
+            if not h.get("hooks", [{}])[0].get("url", "").startswith(ingest)  # older http hooks
+        ]
+        if not any(h.get("hooks", [{}])[0].get("command") == hook["command"] for h in entries):
             entries.append({"matcher": "*", "hooks": [hook]})
+        hooks[event] = entries
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text(json.dumps(data, indent=2) + "\n")
     done.append(f"added trace hooks to {settings}")
