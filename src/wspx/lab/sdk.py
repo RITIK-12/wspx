@@ -50,7 +50,7 @@ def session(model: Any = None, **kwargs: Any) -> Lab:
 def open_lab(
     model: str | torch.nn.Module,
     *,
-    store: str | Path = "wspx-store",
+    store: str | Path | Store = "wspx-store",
     session: str = "local",
     branch: str | None = None,
     tokenizer: Any = None,
@@ -87,7 +87,7 @@ def open_lab(
             workdir=workdir,
             device=device,
         )
-    st = Store(store)
+    st = store if isinstance(store, Store) else Store(store)
     base_reader = None
     hashes = None
     fingerprint = None
@@ -142,7 +142,7 @@ def open_lab(
 def _open_from_checkpoint(
     model: str,
     *,
-    store: str | Path,
+    store: str | Path | Store,
     session: str,
     branch: str | None,
     config: WspxConfig | None,
@@ -179,7 +179,7 @@ def _open_from_checkpoint(
     live = LiveWeights(loaded.model, reader)
     load_buffers(loaded.model, reader, where)
     stream(loaded.model, where, weights=live)
-    st = Store(store)
+    st = store if isinstance(store, Store) else Store(store)
     ir = _cached_ir(st, loaded.fingerprint)
     if ir is None:
         ir = build_ir(

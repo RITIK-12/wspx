@@ -2,13 +2,16 @@
 
 While a tool call runs, each batch the open-weight model reads is recorded as the model
 saw it (the chat template applied, so system instructions are part of it), and each
-generation as what it wrote: its reasoning, any tool calls it made and its answer, split
-out of the raw text when the output uses a known format (``<think>``, the analysis
-channel, ``<tool_call>``). Records name the weights they ran on and what they were for
+generation as what it wrote: its reasoning, any tool calls it made and its answer. The
+reasoning is split off by the markers around it: ``<think>``, an analysis channel, or any
+special token naming thinking or reasoning (Inkling's ``<|content_thinking|>``), so a new
+chat format needs no code here. Records name the weights they ran on and what they were for
 (a ``generate`` call, a test suite, the check canary, a probe).
 
-The control plane stores them for the user only: held-out and blind suite items are
-recorded too, so the records never go back to the driver.
+Every exchange is kept in full (``drain()["full"]``), which the control plane stores where
+only the user reads it and the UI loads on demand; the records shown in the trace are capped
+per call (``[lab] trace_records``) and shortened to their start and end (``trace_chars``).
+Held-out and blind suite items are recorded too, so the records never go back to the driver.
 """
 
 from __future__ import annotations
@@ -20,10 +23,10 @@ from contextlib import contextmanager
 from typing import Any
 
 MAX_RECORDS = 200
-"""Exchanges kept per tool call; the rest are counted."""
+"""Exchanges shown per tool call (all are kept in full); the rest are counted."""
 
 MAX_CHARS = 8000
-"""Characters kept per prompt or output; the middle of a longer text is elided."""
+"""Characters shown per prompt or output (the start and the end; the full text is kept)."""
 
 MAX_FRAMES = 16
 """Frame paths kept for a video given as frames; the count is kept too."""
@@ -34,6 +37,9 @@ _THINK_CLOSE = re.compile(r"^(.*?)</(?:think|thinking)>", re.S)
 _ANALYSIS = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?=<\|end\|>|<\|start\|>|$)", re.S)
 _FINAL = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|$)", re.S)
 _TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
+_MARKER = re.compile(r"(<\|[^<>|\s]{1,64}\|>|<\/?(?:think|thinking|reasoning)>)")
+"""A special token as text: ``<|...|>``, or a bare thinking tag."""
+_THINKING_MARKER = re.compile(r"think|reason|analysis", re.I)
 _TRAILING_SPECIAL = re.compile(
     r"(?:\s*(?:<\|[^<>|]+\|>|</s>|<eos>|<pad>|<unk>|<end_of_turn>|<\|?endoftext\|?>))+\s*$"
 )
@@ -68,6 +74,8 @@ def split_output(text: str) -> dict[str, Any]:
     if opened_in_prompt:
         reasoning.insert(0, opened_in_prompt.group(1).strip())
         rest = rest[opened_in_prompt.end() :]
+    thought, rest = _split_marked(rest)
+    reasoning += thought
     calls = []
     for raw in _TOOL_CALL.findall(rest):
         try:
@@ -85,6 +93,29 @@ def split_output(text: str) -> dict[str, Any]:
         "tool_calls": calls,
         "answer": _TRAILING_SPECIAL.sub("", rest).strip(),
     }
+
+
+def _split_marked(text: str) -> tuple[list[str], str]:
+    """Text in special-token messages: a piece whose opening markers name thinking or
+    reasoning is reasoning, the rest is the answer, markers dropped. Text with no thinking
+    marker comes back as it is."""
+    pieces = _MARKER.split(text)
+    if len(pieces) == 1 or not any(
+        _THINKING_MARKER.search(p) for p in pieces[1::2] if not p.startswith("</")
+    ):
+        return [], text
+    reasoning: list[str] = []
+    answer: list[str] = []
+    opening: list[str] = []
+    for i, piece in enumerate(pieces):
+        if i % 2:  # a marker
+            opening.append(piece)
+            continue
+        if piece.strip():
+            thinking = any(_THINKING_MARKER.search(m) and not m.startswith("</") for m in opening)
+            (reasoning if thinking else answer).append(piece.strip())
+        opening = []
+    return reasoning, "\n".join(answer)
 
 
 def _messages(prompt: Any) -> list[dict[str, Any]] | None:
@@ -122,23 +153,48 @@ class ModelIO:
     """Records the open model's exchanges while a tool call runs (inactive otherwise)."""
 
     def __init__(
-        self, decode: Callable[[list[int]], str] | None, weights: Callable[[], str]
+        self,
+        decode: Callable[[list[int]], str] | None,
+        weights: Callable[[], str],
+        *,
+        max_records: int = MAX_RECORDS,
+        max_chars: int = MAX_CHARS,
     ) -> None:
         self.decode = decode
         self.weights = weights
+        self.max_records = max_records
+        self.max_chars = max_chars
         self.active = False
         self.records: list[dict[str, Any]] = []
-        self.omitted = 0
+        """Every exchange of the call so far, in full."""
         self.purpose = ""
         self.split: str | None = None
 
+    @property
+    def omitted(self) -> int:
+        return max(0, len(self.records) - self.max_records)
+
     def begin(self, tool: str) -> None:
-        self.active, self.records, self.omitted = True, [], 0
+        self.active, self.records = True, []
         self.purpose, self.split = tool, None
 
     def drain(self) -> dict[str, Any]:
-        out = {"records": self.records, "omitted": self.omitted}
-        self.active, self.records, self.omitted = False, [], 0
+        """The call's exchanges: the first ``max_records`` shortened for the trace, the count
+        of the rest, and every one in full (``full``) for the control plane to keep."""
+        shown = [self._short(r) for r in self.records[: self.max_records]]
+        out: dict[str, Any] = {"records": shown, "omitted": self.omitted}
+        if self.records:
+            out["full"] = self.records
+        self.active, self.records = False, []
+        return out
+
+    def _short(self, record: dict[str, Any]) -> dict[str, Any]:
+        out = dict(record)
+        for key in ("prompt", "output", "reasoning", "answer"):
+            value = out.get(key)
+            if isinstance(value, str) and len(value) > self.max_chars:
+                out[key] = clip(value, self.max_chars)
+                out.setdefault("clipped", []).append(key)
         return out
 
     @contextmanager
@@ -169,17 +225,13 @@ class ModelIO:
         except Exception:
             weights = "?"
         for row in range(ids.shape[0]):
-            if len(self.records) >= MAX_RECORDS:
-                self.omitted += 1
-                out.append(None)
-                continue
             real = ids[row][mask[row].bool()].tolist() if mask is not None else ids[row].tolist()
             prompt = prompts[row] if row < len(prompts) else None
             record: dict[str, Any] = {
                 "kind": "forward",
                 "purpose": self.purpose,
                 "weights": weights,
-                "prompt": clip(collapse(self._text(real))),
+                "prompt": collapse(self._text(real)),
                 "prompt_tokens": len(real),
             }
             messages = _messages(prompt)
@@ -214,7 +266,7 @@ class ModelIO:
             raw = self._text(kept)
             record.update(
                 kind="generate",
-                output=clip(raw),
+                output=raw,
                 output_tokens=len(kept),
                 stop="eos" if cut is not None else "max_tokens",
                 settings=settings,
@@ -222,6 +274,3 @@ class ModelIO:
                 batch=len(rows),
                 **split_output(raw),
             )
-            for key in ("reasoning", "answer"):
-                if record.get(key):
-                    record[key] = clip(record[key])

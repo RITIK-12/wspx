@@ -12,7 +12,7 @@ import torch
 
 from wspx.lab import analysis
 from wspx.lab.check import perplexity, token_kl
-from wspx.lab.engines import Engine
+from wspx.lab.engines import Completion, Engine
 from wspx.lab.ir.model_ir import ModelIR
 from wspx.lab.media import is_media
 from wspx.lab.offload import device_of
@@ -51,8 +51,11 @@ class SuiteModel:
         at_base: Callable[[], AbstractContextManager[Any]],
         *,
         engine: Engine | None = None,
+        completer: Callable[..., list[dict[str, Any]]] | None = None,
     ) -> None:
         self._model = model
+        self._completer = completer
+        """The lab's batch API (:meth:`wspx.lab.session.Lab.complete`), for benchmarks."""
         self._engine = engine or Engine(model)
         """Generation goes through the lab's engine; scoring (logits) runs on transformers."""
         self._ir = ir
@@ -83,6 +86,40 @@ class SuiteModel:
         if eos is not None and eos in ids:
             ids = ids[: ids.index(eos)]
         return self._text.decode(ids)
+
+    def complete(
+        self,
+        prompts: Sequence[Any],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int = 0,
+        template: dict[str, Any] | None = None,
+    ) -> list[Completion]:
+        """Answers for many prompts at once through the lab's engine (vLLM batches them),
+        each sampled with a seed of its own: ``text``, ``reasoning`` and ``answer``."""
+        if self._completer is None:
+            raise ValueError("this suite model has no batch API")
+        rows = self._completer(
+            list(prompts),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+            template=template,
+        )
+        return [
+            Completion(
+                r["text"],
+                list(r["ids"]),
+                r["finish"],
+                int(r["prompt_tokens"]),
+                r.get("reasoning"),
+                r.get("answer") or "",
+            )
+            for r in rows
+        ]
 
     def generate_many(
         self,

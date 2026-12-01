@@ -167,6 +167,10 @@ EDIT_OPS = {
     "bake_steer": "bake_steer(direction, *, scale, at)",
     "rank_one_write": "rank_one_write(target, *, key, value, cov=None)",
     "transplant": "transplant(targets, *, source='base')",
+    "placebo": "placebo(targets, *, strength=0.001, seed=0)",
+    "fit_write": "fit_write(target, *, inputs, outputs, rank=1, ridge=0.001)",
+    "fit_lowrank": "fit_lowrank(targets, *, prompts, completions, rank=4, steps=30, lr=0.001, "
+    "decay=0.0001)",
 }
 """The built-in ops ``edit`` stages, by signature (tests keep this in step with the ops)."""
 
@@ -181,15 +185,58 @@ class EditArgs(_Args):
         "units: unit indices. at: a block (14 or 'L14'). key, value: dir: handles or vectors, "
         "key in the target's input space and value in its output space. "
         "source: 'base' restores the unedited weights. bake_steer needs a writer bias in "
-        "block at (most models have none), or at=0 for the token embedding. Merging uses "
+        "block at (most models have none), or at=0 for the token embedding. placebo: a "
+        "random-direction control edit of relative norm strength. fit_write: the rank-k "
+        "change that maps inputs (vectors in the target's input space) to outputs (its "
+        "output space), by ridge least squares. fit_lowrank: low-rank changes on several linear "
+        "layers at once, learnt by a few gradient steps so the model writes each completion "
+        "after its prompt (pick targets with trace reference=… attribution). Merging uses "
         "orthogonalize (vcs merge strategies).",
     )
     args: dict[str, Any] = Field(
         default_factory=dict,
         description="The op's arguments by name, as in its signature above.",
     )
-    precision: Literal["merged", "adapter", "promote"] = "merged"
+    precision: Literal["merged", "adapter", "promote"] = Field(
+        "merged",
+        description="merged: written into the weights (a tensor the checkpoint stores "
+        "quantized, such as NVFP4 experts, is re-encoded in its format and check reports how "
+        "much of the edit survives). adapter: kept as a separate bf16 delta (transformers "
+        "runs it beside the weights; vLLM gets it merged in the stored format). promote: the "
+        "tensor kept in bf16 (transformers only). arch lists what each does on this lab.",
+    )
     scope: str | None = Field(None, description="Declared scope: the edit is refused outside it.")
+
+
+class AttentionArgs(_Args):
+    prompt: Prompt
+    layer: str = Field(
+        description="A layer and its pass: 'L9' (its first), 'L9@2' (its second pass)."
+    )
+    heads: list[int] | None = Field(None, description="Heads to show (default: all).")
+    query: int = Field(-1, description="Query position (negative counts from the end).")
+    top: int = Field(5, ge=1, le=64, description="Keys shown per head.")
+
+
+class PatchArgs(_Args):
+    prompt: Prompt
+    source: str = Field(
+        description="The site whose output is copied: 'resid.L6@1' (layer 6's output on "
+        "its first pass) or a tensor's module on a pass, e.g. 'L6@1.self_attn.q_proj'."
+    )
+    target: str = Field(
+        description="The site whose output is replaced, e.g. 'L6@3.self_attn.q_proj'."
+    )
+    source_prompt: Prompt | None = Field(
+        None, description="Take the source from this prompt (default: the same prompt)."
+    )
+    positions: list[int] | None = Field(
+        None,
+        description="Patch only these positions (negative from the end); needed when the two "
+        "prompts' lengths differ.",
+    )
+    token: str | None = Field(None, description="Report this token's log probability too.")
+    top: int = Field(5, ge=1, le=50)
 
 
 class CheckArgs(_Args):
@@ -200,7 +247,40 @@ class CheckArgs(_Args):
 class TestArgs(_Args):
     suite: str | None = Field(None, description="Suite name; default: all suites in wtests/.")
     vs: str | None = Field(
-        None, description="Paired comparison against a commit, branch or 'base'."
+        None,
+        description="Paired comparison against a commit, branch, 'base' or 'parent' (HEAD "
+        "while patches are staged, else HEAD's parent).",
+    )
+    size: str | int | None = Field(
+        None,
+        description="A benchmark's run size: 'small', 'subset', 'full' (default) or a number "
+        "of items. The same items every time; a smaller run's items are in every larger one.",
+    )
+    samples: int | None = Field(
+        None, ge=1, le=64, description="A benchmark's answers per item, each with its own seed."
+    )
+    null: int = Field(
+        0,
+        ge=0,
+        le=16,
+        description="Also run this many placebo edits (random directions on the same tensors, "
+        "at the same canary KL) on the reference to get the score's noise band; vs defaults "
+        "to the parent. Each is a full run of the suite.",
+    )
+
+
+class CompareArgs(_Args):
+    suite: str = Field(description="The suite or benchmark to compare on.")
+    a: str | None = Field(
+        None, description="Weights compared: the working tree (default), a commit or branch."
+    )
+    b: str | None = Field(
+        None, description="Against: 'parent' (default), 'base', a commit or a branch."
+    )
+    size: str | int | None = Field(None, description="As for test.")
+    samples: int | None = Field(None, ge=1, le=64, description="As for test.")
+    null: int = Field(
+        0, ge=0, le=16, description="Placebo edits to run for the noise band, if none was run."
     )
 
 
@@ -250,20 +330,31 @@ class VcsArgs(_Args):
 
 
 class ExportArgs(_Args):
-    kind: Literal["merged", "peft", "gguf", "bundle"]
-    path: str
+    kind: Literal["patch", "merged", "peft", "gguf", "bundle"] = Field(
+        "patch",
+        description="patch (default): only the changed tensors, and a manifest (`wspx apply` "
+        "puts it in the base); merged: the whole checkpoint; peft: a LoRA adapter; gguf; "
+        "bundle: the commit history.",
+    )
+    path: str = Field(description="Where to write it: a name; exports are kept for the user.")
     base_model: str | None = None
     max_rank: int = Field(64, ge=1, le=4096)
 
 
 class RunArgs(_Args):
-    script: str = Field(
-        description="Path of a Python file; `import wspx; m = wspx.session()` inside it."
+    script: str | None = Field(
+        None, description="Path of a Python file; `import wspx; m = wspx.session()` inside it."
     )
     args: list[str] = Field(default_factory=list)
+    output: str | None = Field(
+        None,
+        description="Read a page of an earlier run's saved output instead (its id, from the "
+        "result's last line); nothing runs.",
+    )
+    page: int = Field(1, ge=1, description="With output: the page, from 1.")
 
 
-JOB_TOOLS = ("test", "run", "export", "generate", "check", "trace")
+JOB_TOOLS = ("test", "compare", "run", "export", "generate", "check", "trace")
 """Tools a background job may run."""
 
 
@@ -271,7 +362,7 @@ class JobsArgs(_Args):
     action: Literal["start", "status", "collect", "cancel"] = Field(
         description="start a job; status of every job; collect a finished one's result; cancel one"
     )
-    tool: Literal["test", "run", "export", "generate", "check", "trace"] | None = Field(
+    tool: Literal["test", "compare", "run", "export", "generate", "check", "trace"] | None = Field(
         None, description="For start: the tool to run in the background."
     )
     args: dict[str, Any] = Field(
@@ -341,6 +432,21 @@ TOOLS: dict[str, ToolSpec] = {
             "output), save it as dir:<name>, and list its top writers.",
             mutates=True,
         ),
+        ToolSpec(
+            "attention",
+            AttentionArgs,
+            "[probe] Attention patterns on one pass of a layer: for each head, the keys a "
+            "query position attends to (with their tokens), the share an attention sink takes "
+            "and the entropy. Weights are after the softmax, so a relative position bias is in "
+            "them.",
+        ),
+        ToolSpec(
+            "patch",
+            PatchArgs,
+            "[probe] Activation patching: run a prompt with one site's output replaced by "
+            "another's (another loop pass, or the same site on another prompt) and see how the "
+            "last token's distribution moves (KL, top tokens, a chosen token's log p).",
+        ),
         # ---- edit: change weights, then check the change
         ToolSpec(
             "edit",
@@ -363,6 +469,14 @@ TOOLS: dict[str, ToolSpec] = {
             "return aggregates only.",
         ),
         ToolSpec(
+            "compare",
+            CompareArgs,
+            "[keep] Paired per-item comparison of two weight states on a suite, as aggregates: "
+            "the change with its 95% bootstrap CI, items fixed and broken, the change per "
+            "category, and the null band (how far placebo edits move the score). Runs only "
+            "what is not cached.",
+        ),
+        ToolSpec(
             "vcs",
             VcsArgs,
             "[keep] Version control: status, discard (drop staged patches), diff, commit, log, "
@@ -373,14 +487,16 @@ TOOLS: dict[str, ToolSpec] = {
         ToolSpec(
             "export",
             ExportArgs,
-            "[keep] Export the working tree: merged checkpoint, PEFT adapter, GGUF or "
-            "portable bundle.",
+            "[keep] Export the working tree: a patch (the changed tensors only, the shippable "
+            "unit), a merged checkpoint, a PEFT adapter, GGUF or the commit bundle. Exports "
+            "are written outside the lab and kept for the user.",
         ),
         ToolSpec(
             "run",
             RunArgs,
             "[keep] Run a Python script in the lab with the SDK preloaded (no network, no "
-            "secrets). Output is capped; the full log is saved.",
+            "secrets). You get the end of its output; the full output is saved and read page by "
+            "page with output=<id> page=N.",
             mutates=True,
         ),
         ToolSpec(

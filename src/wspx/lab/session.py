@@ -42,6 +42,7 @@ from wspx.errors import (
 from wspx.handles import HandleTable
 from wspx.lab import analysis, export, merge, results
 from wspx.lab import ops as op_registry
+from wspx.lab import patch as deltas_mod
 from wspx.lab.check import (
     EditPlan,
     SmokeMetrics,
@@ -150,7 +151,12 @@ class Lab:
                 forbidden=tuple(self.workdir / p for p in self.config.tests.paths),
             )
         self.text = Text(tokenizer, vocab_size=ir.vocab_size, media=media)
-        self.io = ModelIO(_decoder(tokenizer), self._weights_label)
+        self.io = ModelIO(
+            _decoder(tokenizer),
+            self._weights_label,
+            max_records=self.config.lab.trace_records,
+            max_chars=self.config.lab.trace_chars,
+        )
         """The open model's trace: what it was given and what it said, per tool call."""
         self.text.io = self.io
         self.tree = WorkingTree(
@@ -177,6 +183,7 @@ class Lab:
         self.heldout_queries = 0
         self._script: str | None = None
         self._base_canary: dict[str, Any] | None = None
+        self._edit_table: list[dict[str, Any]] | None = None
         self._resume(branch)
 
     # ------------------------------------------------------------------ persistence
@@ -367,14 +374,70 @@ class Lab:
                 )
         if self.heldout_queries:
             lines.append(f"held-out queries so far: {self.heldout_queries}")
+        editing = self._editing()
+        lines.extend(_render_editing(editing, self.engine))
         if self.ir.render_config():
             lines.append(self.ir.render_config())  # last: it is the one part that can run long
         if handles:
             lines.append("handles:\n" + self.handles.table(limit=200))
         return ToolResult(
             "\n".join(lines),
-            {"summary": self.ir.summary(), "branch": branch, "head": head},
+            {"summary": self.ir.summary(), "branch": branch, "head": head, "editing": editing},
         )
+
+    def _stored(self, name: str) -> str:
+        """How the checkpoint stores a tensor: its quantized format (``NVFP4``), or its dtype."""
+        served = self.tree.served
+        info = self.ir.params[name]
+        if served is not None:
+            names = served.checkpoint_names(name, tuple(info.shape))
+            kinds = sorted(
+                {served.formats[ck].kind.upper() for ck in names if ck in served.formats}
+            )
+            if kinds:
+                return "/".join(kinds)
+            dtypes = sorted({served.src.tensors[ck][0] for ck in names if ck in served.src.tensors})
+            if dtypes:
+                return "/".join(dtypes)
+        return str(info.dtype).upper().replace("BFLOAT16", "BF16").replace("FLOAT32", "F32")
+
+    def _editing(self) -> list[dict[str, Any]]:
+        """Per stored format: which tensors, and what each precision does to an edit of them on
+        this lab's engine. Agent prompts can be written from this instead of by hand."""
+        if self._edit_table is not None:
+            return self._edit_table
+        by: dict[str, dict[str, Any]] = {}
+        for name, info in self.ir.params.items():
+            fmt = self._stored(name)
+            row = by.setdefault(fmt, {"stored": fmt, "tensors": 0, "params": 0, "families": []})
+            row["tensors"] += 1
+            row["params"] += math.prod(info.shape)
+            family = re.sub(r"^L\d+(@\d+)?", "L*", self.ir.key_of(name))
+            if family not in row["families"]:
+                row["families"].append(family)
+        vllm = self.engine.name == "vllm"
+        quantized_formats = ("NVFP4", "MXFP8", "MXFP4", "FP8", "INT8", "INTPACK", "GPTQ", "AWQ")
+        for row in by.values():
+            quantized = any(k in row["stored"] for k in quantized_formats)
+            if not quantized:
+                row["merged"] = row["adapter"] = row["promote"] = "exact"
+                row["served"] = "vLLM gets the edit as stored" if vllm else "transformers"
+                continue
+            keep = self.config.check.min_quant_survival
+            row["merged"] = (
+                f"written in {row['stored']} (the blocks it touches re-encoded); check reports the "
+                f"share of the edit kept and refuses it below {keep:.0%}"
+            )
+            if vllm:
+                row["adapter"] = f"merged into {row['stored']} when pushed: as merged"
+                row["promote"] = "refused: vLLM serves this tensor in its stored format"
+                row["served"] = f"vLLM serves the re-encoded {row['stored']} codes"
+            else:
+                row["adapter"] = "exact (a side path in transformers)"
+                row["promote"] = "exact (the tensor is kept in bf16)"
+                row["served"] = "transformers"
+        self._edit_table = sorted(by.values(), key=lambda r: -int(r["params"]))
+        return self._edit_table
 
     def _arch_scope(self, scope: str, limit: int) -> ToolResult:
         if re.fullmatch(r"L[\d*,\-]+", scope):
@@ -395,12 +458,16 @@ class Lab:
             runs = self.ir.runs_of(t.param)
             if runs > 1:
                 facts.append(f"runs {runs}×")
+            stored = self._stored(t.param)
+            if stored.upper() != str(info.dtype).upper() and stored not in ("BF16", "F32"):
+                facts.append(f"stored {stored}")
             rows.append(
                 {
                     "key": name,
                     "kind": role.kind if role is not None else "param",
                     "shape": list(shape),
                     "dtype": info.dtype,
+                    "stored": stored,
                     "facts": " · ".join(facts),
                     "param": t.param,
                 }
@@ -926,6 +993,99 @@ class Lab:
             return hit.score
         return float(unit @ v / (unit.norm() * v.norm()).clamp_min(1e-30))
 
+    def with_room(self, fn: Callable[[], ToolResult]) -> ToolResult:
+        """A probe, given the GPU memory it needs: when it runs out with vLLM beside the lab,
+        vLLM sleeps and the probe runs again (seen live: contrast ran out of memory with vLLM
+        holding 76% of the GPU)."""
+        from wspx.lab.offload import release_gpu
+
+        try:
+            return fn()
+        except torch.cuda.OutOfMemoryError as exc:
+            release_gpu()
+            if not self.engine.can_sleep():
+                raise WspxError(
+                    f"out of GPU memory ({str(exc)[:160]}); lower [lab.vllm] memory, or let vLLM "
+                    "sleep during probes ([lab.vllm] sleep_for_probes = 'auto')"
+                ) from None
+        with self.engine.asleep():
+            result = fn()
+        result.summary += "\n(vLLM slept while this ran, to give it GPU memory)"
+        return result
+
+    # ------------------------------------------------------------------ circuits
+
+    def attention(
+        self,
+        prompt: Prompt,
+        *,
+        layer: str,
+        heads: list[int] | None = None,
+        query: int = -1,
+        top: int = 5,
+    ) -> ToolResult:
+        """Each head's attention from one query position on one pass of a layer: the
+        strongest keys with their tokens, a sink's share, the entropy."""
+        from wspx.lab import circuits
+
+        with self.io.using("attention"), self.engine.probe_room():
+            patterns = circuits.attention_pattern(
+                self.model,
+                self.ir,
+                self.text,
+                prompt,
+                layer=layer,
+                heads=heads,
+                query=query,
+                top=top,
+            )
+        return ToolResult(
+            "\n".join(p.render() for p in patterns),
+            {
+                "patterns": [
+                    {
+                        "label": p.label,
+                        "module": p.module,
+                        "query": p.query,
+                        "heads": [h.__dict__ for h in p.heads],
+                    }
+                    for p in patterns
+                ]
+            },
+        )
+
+    def patch(
+        self,
+        prompt: Prompt,
+        *,
+        source: str,
+        target: str,
+        source_prompt: Prompt | None = None,
+        positions: list[int] | None = None,
+        token: str | None = None,
+        top: int = 5,
+    ) -> ToolResult:
+        """Activation patching: ``prompt`` run with ``target``'s output replaced by
+        ``source``'s (another pass, or the same site on ``source_prompt``)."""
+        from wspx.lab import circuits
+
+        src = circuits.resolve_site(self.ir, self.resolve, source)
+        dst = circuits.resolve_site(self.ir, self.resolve, target)
+        with self.io.using("patch"), self.engine.probe_room():
+            result = circuits.patch_activation(
+                self.model,
+                self.ir,
+                self.text,
+                prompt,
+                source=src,
+                target=dst,
+                source_prompt=source_prompt,
+                positions=positions,
+                token=token,
+                top=top,
+            )
+        return ToolResult(result.render(), {"patch": result.__dict__})
+
     # ------------------------------------------------------------------ trace
 
     def trace(
@@ -999,7 +1159,11 @@ class Lab:
         if precision not in ("merged", "adapter", "promote"):
             raise PatchError(f"precision must be merged, adapter or promote, not {precision!r}")
         args = self._expand_unit_handles(args)
-        deltas = op_registry.call(op, self._ctx(), args)
+        fit: dict[str, Any] | None = None
+        if op == "fit_lowrank":  # needs forward and backward passes, which ops cannot run
+            deltas, fit = self._fit_lowrank(**args)
+        else:
+            deltas = op_registry.call(op, self._ctx(), args)
         if not deltas:
             raise PatchError(f"{op} produced no change")
         plan = EditPlan(
@@ -1011,6 +1175,17 @@ class Lab:
         )
         report = static_check(self.ir, plan)
         report.extend(numeric_check(self.ir, self.tree, plan, self.config.check))
+        if fit is not None:
+            report.stats["fit"] = fit
+            report.diagnostics.append(
+                diag(
+                    Code.REL_NORM,
+                    f"fit_lowrank: loss {fit['loss_before']:.4f} → {fit['loss_after']:.4f} over "
+                    f"{fit['pairs']} pair(s) in {fit['steps']} steps (rank {fit['rank']}, "
+                    f"{len(fit['tensors'])} tensor(s))",
+                    severity=Severity.INFO,
+                )
+            )
         if not report.ok:
             raise CheckFailed(report.errors)
         blobs = []
@@ -1052,6 +1227,132 @@ class Lab:
         self._save()
         return PatchRef(self, f"{record.handle}:{slug}", record, report)
 
+    def _fit_lowrank(
+        self,
+        targets: Any,
+        *,
+        prompts: list[Any],
+        completions: list[Any],
+        rank: int = 4,
+        steps: int = 30,
+        lr: float = 1e-3,
+        decay: float = 1e-4,
+    ) -> tuple[list[TensorDelta], dict[str, Any]]:
+        """A low-rank change on each target matrix, learnt by a few gradient steps so the
+        model writes each completion after its prompt (teacher-forced log likelihood, with an
+        L2 penalty ``decay`` on the change). Several layers at once: the targets are fitted
+        together. Matrices of linear layers only (not stacks of experts)."""
+        import torch.nn.functional as F
+
+        from wspx.lab.offload import refetch_weights
+
+        if len(prompts) != len(completions) or not prompts:
+            raise PatchError("fit_lowrank needs prompts and completions, one completion each")
+        if not 1 <= int(rank) <= 256 or not 1 <= int(steps) <= 500:
+            raise PatchError("fit_lowrank: rank 1-256 and steps 1-500")
+        names = [targets] if isinstance(targets, str) else list(targets)
+        found = [t for n in names for t in self.resolve(n)]
+        if not found:
+            raise PatchError("fit_lowrank: the targets name no tensor")
+        layers: list[tuple[str, torch.nn.Module]] = []
+        for t in found:
+            info = self.ir.params[t.param]
+            module = self.model.get_submodule(info.module)
+            weight = getattr(module, "weight", None)
+            if len(info.shape) != 2 or not isinstance(module, torch.nn.Linear) or weight is None:
+                raise PatchError(
+                    f"{t.address}: fit_lowrank fits matrices of linear layers; this one is "
+                    f"{type(module).__name__} {tuple(info.shape)}"
+                )
+            if all(t.param != n for n, _ in layers):
+                layers.append((t.param, module))
+        device = device_of(self.model)
+        gen = torch.Generator().manual_seed(0)
+        factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for name, _module in layers:
+            out_f, in_f = self.ir.params[name].shape
+            a = (torch.randn(int(rank), int(in_f), generator=gen) / math.sqrt(in_f)).to(device)
+            b = torch.zeros(int(out_f), int(rank), device=device)
+            factors[name] = (a.requires_grad_(True), b.requires_grad_(True))
+        pairs = []
+        for prompt, completion in zip(prompts, completions, strict=True):
+            p_ids = self.text.ids(prompt)
+            if isinstance(completion, str):
+                if self.text.tokenizer is None:
+                    raise PatchError("text completions need a tokenizer; give token ids")
+                c_ids = list(self.text.tokenizer(completion, add_special_tokens=False)["input_ids"])
+            else:
+                c_ids = [int(t) for t in completion]
+            if not c_ids:
+                raise PatchError("fit_lowrank: an empty completion")
+            pairs.append((p_ids, c_ids))
+
+        def hook(name: str) -> Callable[..., Any]:
+            def add(_m: Any, args: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
+                a, b = factors[name]
+                x = args[0]
+                return out + F.linear(F.linear(x.to(a.dtype), a), b).to(out.dtype)
+
+            return add
+
+        def loss_of() -> torch.Tensor:
+            total = torch.zeros((), device=device)
+            for p_ids, c_ids in pairs:
+                ids = torch.tensor([p_ids + c_ids], device=device)
+                logits = analysis.forward(self.model, self.ir, ids, torch.ones_like(ids))[0]
+                logp = torch.log_softmax(logits[len(p_ids) - 1 : -1].float(), dim=-1)
+                total = (
+                    total
+                    - logp[torch.arange(len(c_ids)), torch.tensor(c_ids, device=device)].mean()
+                )
+            reg = sum((a.pow(2).sum() + b.pow(2).sum()) for a, b in factors.values())
+            return total / len(pairs) + decay * reg
+
+        handles = [module.register_forward_hook(hook(name)) for name, module in layers]
+        requires = {n: p.requires_grad for n, p in self.model.named_parameters()}
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+        opt = torch.optim.Adam([x for pair in factors.values() for x in pair], lr=lr)
+        try:
+            with torch.no_grad():
+                before = float(loss_of())
+            with torch.enable_grad(), refetch_weights(self.model):
+                for _ in range(int(steps)):
+                    opt.zero_grad()
+                    loss = loss_of()
+                    loss.backward()  # type: ignore[no-untyped-call]
+                    opt.step()
+            with torch.no_grad():
+                after = float(loss_of())
+        finally:
+            for h in handles:
+                h.remove()
+            for n, p in self.model.named_parameters():
+                p.requires_grad_(requires[n])
+        deltas = []
+        for name, _ in layers:
+            a, b = factors[name]
+            deltas.append(
+                deltas_mod.lowrank(
+                    name,
+                    tuple(self.ir.params[name].shape),
+                    self.base_hash(name),
+                    b.detach().float(),
+                    a.detach().float().T,
+                    op="fit_lowrank",
+                    rank=int(rank),
+                )
+            )
+        fit = {
+            "loss_before": before,
+            "loss_after": after,
+            "pairs": len(pairs),
+            "steps": int(steps),
+            "rank": int(rank),
+            "tensors": [_display(self.ir, n) for n, _ in layers],
+        }
+        return deltas, fit
+
     def _survival(self, deltas: list[TensorDelta], before: TreeState, report: Any) -> None:
         """How much of an edit to a tensor stored quantized survived its format; refused
         (and unstaged) below ``[check] min_quant_survival``."""
@@ -1063,9 +1364,17 @@ class Lab:
             if s is None:
                 continue
             target = _display(self.ir, name)
-            promote = Fix(
-                title='precision="promote" keeps it exact in bf16', action={"precision": "promote"}
-            )
+            if self.engine.name == "vllm":
+                # vLLM serves this tensor in its stored format: promote cannot reach it
+                promote = Fix(
+                    title=f"a larger change: on the {s.format} grid a value moves only when the "
+                    "change reaches half the gap to the next code"
+                )
+            else:
+                promote = Fix(
+                    title='precision="promote" keeps it exact in bf16',
+                    action={"precision": "promote"},
+                )
             if s.kept < self.config.check.min_quant_survival:
                 self.tree.checkout(before)
                 raise CheckFailed(
@@ -1247,7 +1556,10 @@ class Lab:
             logits = analysis.forward(self.model, self.ir, ids, mask)
         kl = token_kl(self._base_canary["logits"].to(logits.device), logits, mask)
         reasons: list[str] = []
-        if self.text.tokenizer is not None:
+        # the serving engine's own canary (vLLM): a push it did not take is reported here,
+        # and generating on those weights is refused
+        served = self.engine.served_check(self.text)
+        if self.text.tokenizer is not None and (served is None or served.get("ok", True)):
             prompts, eos = CANARY_PROMPTS[:4], self.text.eos_id
             if "degenerate" not in self._base_canary:
                 # a reasoning model can end a bare prompt at once: that is the base, not a fault
@@ -1264,7 +1576,12 @@ class Lab:
                     if r not in before and r not in reasons
                 )
         return SmokeMetrics(
-            kl, self._base_canary["ppl"], perplexity(logits, ids, mask), reasons, self._image_kl()
+            kl,
+            self._base_canary["ppl"],
+            perplexity(logits, ids, mask),
+            reasons,
+            self._image_kl(),
+            served,
         )
 
     def _image_kl(self) -> float | None:
@@ -1314,8 +1631,19 @@ class Lab:
         return found
 
     def test(
-        self, suite: str | None = None, *, vs: str | None = None, caller: str = "driver"
+        self,
+        suite: str | None = None,
+        *,
+        vs: str | None = None,
+        caller: str = "driver",
+        size: str | int | None = None,
+        samples: int | None = None,
+        null: int = 0,
     ) -> ToolResult:
+        """Run suites on the working tree; ``vs`` pairs each with another revision (``base``,
+        ``parent``, a commit or branch). A benchmark runs at a ``size`` (small, subset, full
+        or a number of items) with ``samples`` answers per item. ``null`` placebo edits give
+        the score's noise band (``vs`` defaults to the parent then)."""
         suites = self._suites()
         names = [suite] if suite else [n for n in suites if n not in BUILTIN]
         if not names:
@@ -1323,31 +1651,231 @@ class Lab:
         missing = [n for n in names if n not in suites]
         if missing:
             raise WspxError(f"no suite {missing[0]!r}; available: {', '.join(sorted(suites))}")
-        lines, data = [], []
+        lines, data, settle = [], [], []
         for name in names:
-            s = suites[name]
+            s = self._suite_for(suites[name], size, samples)
             current = self._run(s, self.tree.state)
-            reference = None
-            if vs is not None:
-                state = (
-                    TreeState()
-                    if vs == "base"
-                    else TreeState.from_dict(
-                        self.repo.tree_of_oid(self.repo.resolve(vs, self.session))
-                    )
-                )
-                reference = self._run(s, state)
+            reference = ref_state = None
+            label = vs
+            if vs is None and null:
+                ref_state, label = self._parent_state()
+            elif vs is not None:
+                ref_state = self._state_for(vs)
+            if ref_state is not None:
+                reference = self._run(s, ref_state)
+            band = self._null_band(s, ref_state, null) if null and ref_state is not None else None
             if s.heldout:
                 self.heldout_queries += 1
-            lines.append(runner.summary(current, vs=reference, vs_label=vs))
+            lines.append(runner.summary(current, vs=reference, vs_label=label, null=band))
             data.append(runner.driver_view(current) if caller != "ui" else current.__dict__)
+            settle.append(self._settle_entry(s, current, reference, label, band, "test"))
         self._save()
-        return ToolResult("\n".join(lines), {"runs": data})
+        out: dict[str, Any] = {"runs": data}
+        if any(e["pending"] for e in settle):
+            out["settle"] = settle
+        return ToolResult("\n".join(lines), out)
+
+    def compare(
+        self,
+        suite: str,
+        *,
+        a: str | None = None,
+        b: str | None = None,
+        size: str | int | None = None,
+        samples: int | None = None,
+        null: int = 0,
+    ) -> ToolResult:
+        """Paired per-item comparison of a suite on two weight states, as aggregates: the
+        change with its bootstrap CI, items fixed and broken, the change per category, and the
+        null band when one was run (``null`` placebo edits run it now). ``a`` defaults to the
+        working tree, ``b`` to its parent (HEAD when patches are staged, else HEAD's parent)."""
+        suites = self._suites()
+        if suite not in suites:
+            raise WspxError(f"no suite {suite!r}; available: {', '.join(sorted(suites))}")
+        s = self._suite_for(suites[suite], size, samples)
+        state_a = self.tree.state if a in (None, "", "working", "staged") else self._state_for(a)
+        if b in (None, "", "parent"):
+            state_b, label = self._parent_state()
+        else:
+            state_b, label = self._state_for(b), b
+        run_a, run_b = self._run(s, state_a), self._run(s, state_b)
+        band = self._null_band(s, state_b, null) if null else self._cached_band(s, state_b)
+        if s.heldout:
+            self.heldout_queries += 1
+        self._save()
+        out: dict[str, Any] = {}
+        entry = self._settle_entry(s, run_a, run_b, label, band, "compare")
+        if entry["pending"]:
+            out["settle"] = [entry]
+            return ToolResult(
+                f"{suite}: {entry['pending']} check(s) are graded outside the lab; the control "
+                "plane fills in the comparison",
+                out,
+            )
+        agg = runner.compare(run_a, run_b, null=band)
+        out["compare"] = agg
+        return ToolResult(runner.render_compare(agg, a or "working tree", label), out)
+
+    def _settle_entry(
+        self,
+        suite: Suite,
+        current: runner.RunResult,
+        reference: runner.RunResult | None,
+        label: str | None,
+        band: runner.NullBand | None,
+        mode: str,
+    ) -> dict[str, Any]:
+        """What the control plane needs to grade a run's deferred checks and redo the answer."""
+        return {
+            "mode": mode,
+            "suite": suite.name,
+            "labels": suite.labels,
+            "pending": current.pending + (reference.pending if reference else 0),
+            "rel": self._run_rel(suite, current.tree),
+            "run": current.__dict__,
+            "vs": reference.__dict__ if reference is not None else None,
+            "vs_rel": self._run_rel(suite, reference.tree) if reference is not None else None,
+            "vs_label": label,
+            "null": band.to_dict() if band is not None else None,
+        }
+
+    def _suite_for(self, s: Suite, size: str | int | None, samples: int | None) -> Suite:
+        """The suite as asked: a benchmark at another size or number of samples."""
+        if size is None and samples is None:
+            return s
+        bench = runner.BENCHMARKS.get(s.benchmark) if s.benchmark else None
+        if bench is None and s.benchmark:
+            from wspx.testing.bench import installed
+
+            bench = next((b for b in installed() if b.name == s.benchmark), None)
+        if bench is None:
+            raise WspxError(
+                f"{s.name} is not a benchmark: size and samples apply to suites written as a "
+                "wspx.testing.Benchmark"
+            )
+        made: Suite = bench.suite(size=size if size is not None else "full", samples=samples)
+        return made
+
+    def _state_for(self, rev: str) -> TreeState:
+        if rev == "base":
+            return TreeState()
+        if rev == "parent":
+            return self._parent_state()[0]
+        return TreeState.from_dict(self.repo.tree_of_oid(self.repo.resolve(rev, self.session)))
+
+    def _parent_state(self) -> tuple[TreeState, str]:
+        """What the working tree is measured against: HEAD while patches are staged, else
+        HEAD's parent (the base for the first commit)."""
+        head = self.repo.head(self.session)
+        if head is None:
+            return TreeState(), "base"
+        if self.staged or self.tree_key(self.tree.state) != self.tree_key(self._committed_state()):
+            return self._committed_state(), "HEAD"
+        try:
+            parent = self.repo.resolve("HEAD~1", self.session)
+        except WspxError:
+            parent = None
+        if parent is None:
+            return TreeState(), "base"
+        return TreeState.from_dict(self.repo.tree_of_oid(parent)), short(parent)
+
+    # ------------------------------------------------------------------ null band
+
+    def _null_rel(self, suite: Suite, key: str) -> str:
+        engine = "" if self.engine.name == "hf" else f"-{self.engine.name}"
+        return f"nulls/{key}/{suite.name}/{suite.hash}-{suite.seed}{engine}.json"
+
+    def _cached_band(self, suite: Suite, ref: TreeState) -> runner.NullBand | None:
+        raw = self.store.read_file(self._null_rel(suite, self.tree_key(ref)))
+        return runner.NullBand.from_dict(json.loads(raw)) if raw else None
+
+    def _null_band(self, suite: Suite, ref: TreeState, n: int) -> runner.NullBand:
+        """``n`` placebo edits on ``ref``: random directions on the tensors the working tree
+        changes (the final norm when it changes none), each scaled to the working tree's
+        canary KL from ``ref``, and how far each moves the suite's score from ``ref``'s."""
+        n = int(n)
+        if n < 1:
+            raise WspxError("null takes the number of placebo edits, at least 1")
+        key = self.tree_key(ref)
+        cached = self._cached_band(suite, ref)
+        if cached is not None and len(cached.deltas) >= n:
+            return cached
+        current = self.tree.state
+        tensors = sorted(
+            t
+            for t in current.tensors() | ref.tensors()
+            if _tree_entry(current.to_dict(), t) != _tree_entry(ref.to_dict(), t)
+        ) or list(self.ir.semantics.final_norm[:1])
+        if not tensors:
+            raise WspxError("a null band needs tensors to place edits on: stage an edit first")
+        target = max(self._canary_kl(ref, current), 1e-4)
+        reference = self._run(suite, ref)
+        deltas: list[float] = list(cached.deltas) if cached is not None else []
+        for i in range(len(deltas), n):
+            state = self._placebo_state(ref, tensors, target, seed=1000 + i)
+            placebo = self._run(suite, state)
+            deltas.append(float(runner.paired(placebo, reference).mean_delta))
+        band = runner.NullBand(suite.name, key, deltas, target, tensors)
+        self.store.write_file(
+            self._null_rel(suite, key), json.dumps(band.to_dict(), sort_keys=True).encode()
+        )
+        return band
+
+    def _canary_logits(self, state: TreeState) -> torch.Tensor:
+        ids, mask = self._canary()
+        with torch.no_grad(), self.at_state(state):
+            return analysis.forward(self.model, self.ir, ids, mask).cpu()
+
+    def _canary_kl(
+        self, a: TreeState, b: TreeState, *, a_logits: torch.Tensor | None = None
+    ) -> float:
+        _, mask = self._canary()
+        la = a_logits if a_logits is not None else self._canary_logits(a)
+        lb = self._canary_logits(b)
+        return token_kl(la, lb, mask.cpu())
+
+    def _placebo_state(
+        self, ref: TreeState, tensors: list[str], kl: float, *, seed: int
+    ) -> TreeState:
+        """``ref`` plus a placebo edit whose canary KL from ``ref`` is about ``kl``."""
+        rel = 1e-3
+        state = ref
+        ref_logits = self._canary_logits(ref)  # once: each pass streams the whole model
+        for _ in range(4):
+            deltas = self._placebo_deltas(ref, tensors, rel, seed)
+            for d in deltas:
+                self.store.objects.put(d.to_bytes())
+            state = ref.with_deltas(deltas, "merged")
+            got = self._canary_kl(ref, state, a_logits=ref_logits)
+            if got <= 0 or not math.isfinite(got):
+                rel *= 10
+                continue
+            if 0.7 * kl <= got <= 1.4 * kl:
+                break
+            rel *= math.sqrt(kl / got)  # the canary KL grows as the square of the change
+        return state
+
+    def _placebo_deltas(
+        self, ref: TreeState, tensors: list[str], rel: float, seed: int
+    ) -> list[TensorDelta]:
+        from wspx.lab.ops.builtin import placebo_delta
+
+        out = []
+        with self.at_state(ref):
+            for i, name in enumerate(tensors):
+                live = self.tree.params[name].detach().float()
+                out.append(placebo_delta(self._ctx(), name, live, rel=rel, seed=seed * 7919 + i))
+        return out
+
+    def _run_rel(self, suite: Suite, key: str) -> str:
+        """Where a suite's run on the weights ``key`` is kept: one file per engine, since
+        vLLM and transformers do not answer token for token alike."""
+        engine = "" if self.engine.name == "hf" else f"-{self.engine.name}"
+        return f"runs/{key}/{suite.name}/{suite.hash}-{suite.seed}{engine}.json"
 
     def _run(self, suite: Suite, state: TreeState) -> runner.RunResult:
         key = self.tree_key(state)
-        engine = "" if self.engine.name == "hf" else f"-{self.engine.name}"
-        rel = f"runs/{key}/{suite.name}/{suite.hash}-{suite.seed}{engine}.json"
+        rel = self._run_rel(suite, key)
         raw = self.store.read_file(rel)
         if raw is not None:
             cached = runner.RunResult.from_json(raw)
@@ -1355,12 +1883,21 @@ class Lab:
                 cached.cached = True
                 return cached
         split = "heldout" if suite.heldout else "blind" if suite.blind else None
+        working = state == self.tree.state
         with self.at_state(state), self.io.using(f"suite {suite.name}", split):
             model = SuiteModel(
-                self.model, self.ir, self.text.unrestricted(), self.at_base, engine=self.engine
+                self.model,
+                self.ir,
+                self.text.unrestricted(),
+                self.at_base,
+                engine=self.engine,
+                completer=self.complete,
             )
             result = runner.run_suite(suite, model, key)
             result.engine = self.engine.provenance()
+            result.session = self.session
+            result.head = self.repo.head(self.session) or ""
+            result.staged = len(self.staged) if working else 0
         self.store.write_file(rel, result.to_json())
         return result
 
@@ -1713,9 +2250,10 @@ class Lab:
             return [f"  (behaviour not compared: the test files did not load: {exc})"]
         out, withheld = [], 0
         for suite in suites.values():
-            rel = f"{suite.name}/{suite.hash}-{suite.seed}.json"
-            raw_a = self.store.read_file(f"runs/{ka}/{rel}")
-            raw_b = self.store.read_file(f"runs/{kb}/{rel}")
+            # the engine's own runs (vLLM's are kept apart from transformers'): seen live,
+            # vcs diff on a vLLM lab never found a run to compare
+            raw_a = self.store.read_file(self._run_rel(suite, ka))
+            raw_b = self.store.read_file(self._run_rel(suite, kb))
             if raw_a is None or raw_b is None:
                 continue
             ra, rb = runner.RunResult.from_json(raw_a), runner.RunResult.from_json(raw_b)
@@ -2129,7 +2667,22 @@ class Lab:
             "processor": self.processor,
             "served": self.tree.served,
         }
-        if kind == "merged":
+        if kind == "patch":
+            if self.source_dir is None:
+                raise WspxError("a patch needs the base checkpoint folder; export merged instead")
+            info = export.export_patch(
+                self.model,
+                self.ir,
+                out,
+                changed=sorted(self.tree.state.tensors()),
+                weights=self.tree.weights
+                if self.tree.weights is not None
+                else dict(self.model.named_parameters()),
+                source=self.source_dir,
+                served=self.tree.served,
+                manifest=self._patch_manifest(),
+            )
+        elif kind == "merged":
             info = export.export_merged(
                 self.model, self.ir, out, weights=self.tree.weights, **files
             )
@@ -2144,7 +2697,9 @@ class Lab:
         elif kind == "bundle":
             info = self._bundle(out)
         else:
-            raise WspxError(f"unknown export kind {kind!r}; use merged, peft, gguf or bundle")
+            raise WspxError(
+                f"unknown export kind {kind!r}; use patch, merged, peft, gguf or bundle"
+            )
         notes = "".join(f"\n  ! {w}" for w in info.get("warnings", []))
         if self.scratch:  # seen live: a cloud export "succeeded" and was gone with the lab
             notes += (
@@ -2162,6 +2717,26 @@ class Lab:
             f"exported {kind} to {info['path']}{notes}",
             {k: v for k, v in info.items() if k != "hashes"},
         )
+
+    def _patch_manifest(self) -> dict[str, Any]:
+        """What a patch is: the base model, and the commit (or staged work) it carries."""
+        from wspx import __version__
+
+        head = self.repo.head(self.session)
+        commit = self.repo.get_commit(head) if head else None
+        return {
+            "base_model": self.config.model.id or (self.source_dir.name if self.source_dir else ""),
+            "revision": self.config.model.revision,
+            "fingerprint": self.ir.fingerprint,
+            "arch": self.ir.arch,
+            "commit": head,
+            "parent": commit.parents[0] if commit and commit.parents else None,
+            "message": commit.message if commit else "",
+            "result_hashes": commit.result_hashes if commit else {},
+            "tree": self.tree_key(self.tree.state),
+            "staged": len(self.staged),
+            "wspx": __version__,
+        }
 
     def _bundle(self, out: Path) -> dict[str, Any]:
         head = self.repo.head(self.session)
@@ -2256,9 +2831,15 @@ class Lab:
             sdk.activate(previous)
         output = buf.getvalue()
         oid = self.store.objects.put(output.encode())
-        tail = output.splitlines()[-RUN_TAIL_LINES:]
-        text = "\n".join(tail)[-RUN_TAIL_BYTES:]
-        data: dict[str, Any] = {"output": oid, "script": digest, "ok": ok}
+        size = self._page_size()
+        pages = max(1, math.ceil(len(output) / size))
+        text = output[-size:]
+        if pages > 1:
+            text = (
+                f"(the last {size:,} of {len(output):,} characters: page {pages} of {pages}; "
+                f"`run output={short(oid, 12)} page=1` reads from the start)\n" + text
+            )
+        data: dict[str, Any] = {"output": oid, "script": digest, "ok": ok, "pages": pages}
         returned, self._returned = self._returned, None
         if returned is not None:  # the script's own data: callers no longer parse printed ids
             data["result"] = returned
@@ -2268,6 +2849,26 @@ class Lab:
             f"{text}\n[{'ok' if ok else 'failed'} · script {digest[7:19]} · full output {short(oid, 12)}]",
             data,
             ok=ok,
+        )
+
+    def _page_size(self) -> int:
+        return max(1000, self.config.lab.output_chars - 600)
+
+    def read_output(self, ref: str, page: int = 1) -> ToolResult:
+        """A page of a ``run`` script's saved output (pages count from 1)."""
+        try:
+            oid = self.store.objects.resolve_prefix(ref.removeprefix("o_"))
+            text = self.store.objects.get(oid).decode(errors="replace")
+        except Exception as exc:
+            raise WspxError(f"{ref}: no saved output by that id ({exc})") from None
+        size = self._page_size()
+        pages = max(1, math.ceil(len(text) / size))
+        if not 1 <= page <= pages:
+            raise WspxError(f"{ref} has {pages} page(s)")
+        body = text[(page - 1) * size : page * size]
+        return ToolResult(
+            f"{body}\n[output {short(oid, 12)} · page {page} of {pages}]",
+            {"output": oid, "page": page, "pages": pages},
         )
 
     def returns(self, value: Any) -> None:
@@ -2417,6 +3018,31 @@ class EditNamespace:
             return self._lab.edit_op(op, **_bind_positional(op, positional, args))
 
         return call
+
+
+def _render_editing(rows: list[dict[str, Any]], engine: Engine) -> list[str]:
+    """``arch``'s editing table: each stored format, and what each precision does there."""
+    if not rows:
+        return []
+    who = engine.label() or "transformers"
+    out = [f"editing (served by {who}):"]
+    for r in rows:
+        fams = ", ".join(r["families"][:3]) + (" …" if len(r["families"]) > 3 else "")
+        line = f"  {r['stored']} · {_human_count(r['params'])} params in {r['tensors']} tensors ({fams})"
+        if r["merged"] == r["adapter"] == r["promote"] == "exact":
+            out.append(line + ": every precision exact")
+        else:
+            out.append(
+                line + f": merged {r['merged']}; adapter {r['adapter']}; promote {r['promote']}"
+            )
+    return out
+
+
+def _human_count(n: int) -> str:
+    for unit, size in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if n >= size:
+            return f"{n / size:.2f}{unit}"
+    return str(n)
 
 
 def _decoder(tokenizer: Any) -> Any:

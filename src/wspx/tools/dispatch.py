@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from wspx.lab.session import Lab, ToolResult
 
 
+PROBES = frozenset({"trace", "activations", "contrast", "attention", "patch"})
+"""Tools that run transformers' forward (and backward) passes and need GPU memory for it."""
+
 PROJECT_TOOL = "__project_tool__"
 """Runs one of the project's own tools (``[[driver.tools]]``); only the control plane calls
 it, with the tool's ``call`` from the session's record, never a driver."""
@@ -46,6 +49,8 @@ def call(
         )
         return ToolResult(f"{name}: invalid arguments: {problems}", ok=False)
     try:
+        if name in PROBES:
+            return lab.with_room(lambda: _run(lab, name, args))
         return _run(lab, name, args)
     except CheckFailed as exc:
         text = "\n".join(d.render() for d in exc.diagnostics)
@@ -106,6 +111,20 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
             target=a.target,
             top=a.top,
         )
+    if name == "attention":
+        return lab.attention(
+            prompt_arg(a.prompt), layer=a.layer, heads=a.heads, query=a.query, top=a.top
+        )
+    if name == "patch":
+        return lab.patch(
+            prompt_arg(a.prompt),
+            source=a.source,
+            target=a.target,
+            source_prompt=prompt_arg(a.source_prompt) if a.source_prompt is not None else None,
+            positions=a.positions,
+            token=a.token,
+            top=a.top,
+        )
     if name == "edit":
         p = lab.edit_op(a.op, precision=a.precision, scope=a.scope, **a.args)
         return ToolResult(p.summary, {"handle": p.handle, "record": p.record.oid}, [p.handle])
@@ -113,12 +132,18 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
         report = lab.check(a.patch, level=a.level)
         return ToolResult(report.summary(), report.model_dump(mode="json"), ok=report.ok)
     if name == "test":
-        return lab.test(a.suite, vs=a.vs)
+        return lab.test(a.suite, vs=a.vs, size=a.size, samples=a.samples, null=a.null)
+    if name == "compare":
+        return lab.compare(a.suite, a=a.a, b=a.b, size=a.size, samples=a.samples, null=a.null)
     if name == "vcs":
         return _vcs(lab, a)
     if name == "export":
         return lab.export(a.kind, a.path, base_model=a.base_model, max_rank=a.max_rank)
     if name == "run":
+        if a.output:
+            return lab.read_output(a.output, a.page)
+        if not a.script:
+            raise WspxError("run needs a script (or output=<id> to read a saved output)")
         return lab.run(a.script, args=a.args)
     raise WspxError(f"tool {name} has no handler")  # pragma: no cover - TOOLS and handlers agree
 

@@ -1,13 +1,19 @@
-"""Export (§5.5.3): merged checkpoints, PEFT adapters, GGUF and portable bundles.
+"""Export (§5.5.3): patches, merged checkpoints, PEFT adapters, GGUF and portable bundles.
 
-``merged`` writes the live tensors, so the checkpoint is bit-identical to
-what was tested. ``peft`` is exact for low-rank deltas and reports the error
-of a truncated SVD otherwise.
+``patch`` (the default) is the shippable unit: only the checkpoint tensors an edit changed
+(the changed rows or experts of each), in the checkpoint's own names and format, and a
+manifest naming the base model, the commit and the hash of every tensor written. ``wspx
+apply`` writes the base checkpoint with the patch in it, byte for byte what ``merged``
+writes. ``merged`` writes the live tensors shard by shard (a quantized checkpoint keeps its
+format), so the checkpoint is bit-identical to what was tested. ``peft`` is exact for
+low-rank deltas and reports the error of a truncated SVD otherwise.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -71,7 +77,7 @@ def export_merged(
     dequantized = bool(
         src and src.quantized and getattr(model, "hf_quantizer", None) is None and served is None
     )
-    stored: list[dict[str, torch.Tensor]] = []
+    quantized: list[str] = []
     kept_bf16: list[str] = []
     if served is not None:
         for name in sorted(live):
@@ -82,9 +88,18 @@ def export_merged(
                 kept_bf16 += served.checkpoint_names(name, shape)
                 live[name] = live[name].to(_dtype(ir.params[name].dtype))
                 continue
-            parts = served.stored(name) or served.source_parts(name, shape, torch.device("cpu"))
-            stored.append({k: v.detach().cpu().contiguous() for k, v in parts.items()})
+            quantized.append(name)
+        for name in quantized:
             del live[name]
+
+    def stored() -> Iterator[dict[str, torch.Tensor]]:
+        """Tensors stored quantized, one at a time as they are written: holding every one
+        first held a quantized model's whole size in memory."""
+        for name in quantized:
+            shape = shapes[name]
+            parts = served.stored(name) or served.source_parts(name, shape, torch.device("cpu"))
+            yield {k: v.detach().cpu().contiguous() for k, v in parts.items()}
+
     written: dict[str, tuple[str, tuple[int, ...]]] = {}
     shards: list[list[str]] = []
     weight_map: dict[str, str] = {}
@@ -106,7 +121,7 @@ def export_merged(
         for c in checkpoint.names_in_checkpoint(model, n, shapes[n])
     }
     cast = 0
-    for raw in [*stored, *checkpoint.stream(model, live)]:
+    for raw in itertools.chain(stored(), checkpoint.stream(model, live)):
         batch, recast = checkpoint.as_stored(src, raw, keep)
         cast += recast
         for name, t in batch.items():
@@ -519,3 +534,200 @@ def export_bundle(
             info.size = len(blob)
             tar.addfile(info, io.BytesIO(blob))
     return {"path": str(out_file), "objects": len(objects)}
+
+
+# --------------------------------------------------------------------------- patches
+
+PATCH_FORMAT = "wspx.patch/1"
+PATCH_FILE = "patch.safetensors"
+MANIFEST = "manifest.json"
+_ROWS_AT_MOST = 0.5
+"""A tensor whose changed rows are more than this share of it is kept whole."""
+
+
+def tensor_digest(t: torch.Tensor) -> str:
+    """sha256 of a tensor's bytes as stored (dtype and shape are in the manifest)."""
+    data = t.detach().cpu().contiguous()
+    if data.dtype in (torch.bfloat16,) or str(data.dtype).startswith("torch.float8"):
+        data = data.view(torch.uint8) if data.element_size() == 1 else data.view(torch.int16)
+    return hashlib.sha256(data.numpy().tobytes()).hexdigest()
+
+
+def _source_tensors(src: checkpoint.Source, names: list[str]) -> dict[str, torch.Tensor]:
+    from safetensors import safe_open
+
+    out: dict[str, torch.Tensor] = {}
+    for fname in sorted(src.weight_files):
+        with safe_open(str(src.path / fname), framework="pt") as fh:
+            keys = set(fh.keys())
+            for n in names:
+                if n in keys and n not in out:
+                    out[n] = fh.get_tensor(n)
+    return out
+
+
+def export_patch(
+    model: torch.nn.Module,
+    ir: ModelIR,
+    out: Path,
+    *,
+    changed: list[str],
+    weights: Mapping[str, torch.Tensor],
+    source: Path,
+    served: Any = None,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """The checkpoint tensors the working tree changes, against the source checkpoint: the
+    rows (or experts) that differ, in the checkpoint's names and stored format."""
+    src = checkpoint.read_source(source)
+    if src is None or not src.tensors:
+        raise WspxError("a patch needs the base checkpoint's safetensors to diff against")
+    out.mkdir(parents=True, exist_ok=True)
+    meta = dict(model.named_parameters())
+    shapes = {n: tuple(p.shape) for n, p in meta.items()}
+    produced: dict[str, torch.Tensor] = {}
+    promoted = {
+        n
+        for n in changed
+        if n in meta and meta[n].dtype == torch.float32 and ir.params[n].dtype != "float32"
+    }
+
+    def quantized(name: str) -> bool:
+        return bool(served is not None and served.quantized(name, shapes[name]))
+
+    plain_changed = []
+    for name in changed:
+        shape = shapes[name]
+        if quantized(name) and name not in promoted:
+            parts = served.stored(name) or served.source_parts(name, shape, torch.device("cpu"))
+            produced.update({k: v.detach().cpu().contiguous() for k, v in parts.items()})
+        else:
+            plain_changed.append(name)
+    # a whole layer at a time: a checkpoint tensor transformers split or fused on load needs
+    # its partners (unchanged tensors convert back to the base's bytes and are left out)
+    group_of = {n: g for g in checkpoint.groups(sorted(shapes)) for n in g}
+    needed = {m for n in plain_changed for m in group_of.get(n, [n])}
+    plain = {
+        n: weights[n]
+        for n in sorted(needed)
+        if n in shapes and (n in plain_changed or not quantized(n))
+    }
+    for batch in checkpoint.stream(model, plain):
+        cast, _ = checkpoint.as_stored(src, batch)
+        produced.update(cast)
+    base = _source_tensors(src, sorted(produced))
+    tensors: dict[str, torch.Tensor] = {}
+    entries: list[dict[str, Any]] = []
+    for name in sorted(produced):
+        new = produced[name]
+        entry: dict[str, Any] = {
+            "name": name,
+            "dtype": checkpoint.st_dtype(new),
+            "shape": list(new.shape),
+            "sha256": tensor_digest(new),
+        }
+        old = base.get(name)
+        if old is not None and tuple(old.shape) == tuple(new.shape) and old.dtype == new.dtype:
+            if torch.equal(old, new):
+                continue
+            if new.dim() >= 2:
+                mask = old != new
+                differs = mask.reshape(new.shape[0], -1).any(dim=1)
+                rows = differs.nonzero().flatten().tolist()
+                if len(rows) <= _ROWS_AT_MOST * new.shape[0]:  # rows, or experts
+                    entry["rows"] = rows
+                    tensors[name] = new[rows].contiguous()
+                    entries.append(entry)
+                    continue
+                if new.dim() == 2:  # input features (a column edit changes every row)
+                    cols = mask.any(dim=0).nonzero().flatten().tolist()
+                    if len(cols) <= _ROWS_AT_MOST * new.shape[1]:
+                        entry["cols"] = cols
+                        tensors[name] = new[:, cols].contiguous()
+                        entries.append(entry)
+                        continue
+        elif old is None:
+            entry["new"] = True
+        tensors[name] = new
+        entries.append(entry)
+    save_file(tensors, str(out / PATCH_FILE), metadata={"format": PATCH_FORMAT})
+    full = {
+        **manifest,
+        "format": PATCH_FORMAT,
+        "tensors": entries,
+        "promoted": sorted(promoted),
+    }
+    (out / MANIFEST).write_text(json.dumps(full, indent=2, sort_keys=True))
+    nbytes = sum(t.numel() * t.element_size() for t in tensors.values())
+    return {
+        "path": str(out),
+        "files": [PATCH_FILE, MANIFEST],
+        "tensors": len(entries),
+        "bytes": nbytes,
+        "warnings": [],
+        "notes": [
+            f"{len(entries)} checkpoint tensor(s), {nbytes / 2**20:.1f} MB; `wspx apply` writes "
+            "the base with it"
+        ],
+    }
+
+
+def apply_patch(base: Path, patch_dir: Path, out: Path) -> dict[str, Any]:
+    """The base checkpoint with a patch in it, in ``out``: shards the patch touches are
+    rewritten, the rest copied. Every patched tensor's hash is checked against the manifest."""
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    manifest = json.loads((patch_dir / MANIFEST).read_text())
+    if manifest.get("format") != PATCH_FORMAT:
+        raise WspxError(f"{patch_dir}: not a wspx patch ({manifest.get('format')})")
+    src = checkpoint.read_source(base)
+    if src is None or not src.tensors:
+        raise WspxError(f"{base}: no safetensors checkpoint here")
+    stored = load_file(str(patch_dir / PATCH_FILE))
+    entries = {e["name"]: e for e in manifest["tensors"]}
+    missing = [n for n, e in entries.items() if n not in src.tensors and not e.get("new")]
+    if missing:
+        raise WspxError(f"the base has no {missing[0]}: is it the model this patch was made on?")
+    out.mkdir(parents=True, exist_ok=True)
+    where: dict[str, str] = {}
+    for fname in sorted(src.weight_files):
+        with safe_open(str(src.path / fname), framework="pt") as fh:
+            for k in fh.keys():  # noqa: SIM118 - safe_open is not a mapping
+                where[k] = fname
+    touched = {where[n] for n in entries if n in where}
+    new_only = [n for n in entries if n not in where]
+    for item in src.path.iterdir():
+        if item.is_file() and item.name not in touched and not (out / item.name).exists():
+            shutil.copy2(item, out / item.name)
+    checked = 0
+    for fname in sorted(touched):
+        with safe_open(str(src.path / fname), framework="pt") as fh:
+            metadata = fh.metadata()
+            tensors = {k: fh.get_tensor(k) for k in fh.keys()}  # noqa: SIM118
+        for name, e in entries.items():
+            if where.get(name) != fname:
+                continue
+            value = stored[name]
+            if "rows" in e:
+                full = tensors[name].clone()
+                full[e["rows"]] = value.to(full.dtype)
+                value = full
+            elif "cols" in e:
+                full = tensors[name].clone()
+                full[:, e["cols"]] = value.to(full.dtype)
+                value = full
+            if tensor_digest(value) != e["sha256"]:
+                raise WspxError(f"{name}: the patched tensor's hash differs from the manifest's")
+            tensors[name] = value
+            checked += 1
+        save_file(tensors, str(out / fname), metadata=metadata)
+    if new_only:
+        extra = {n: stored[n] for n in new_only}
+        save_file(extra, str(out / "patch-extra.safetensors"), metadata={"format": "pt"})
+        index = out / "model.safetensors.index.json"
+        if index.exists():
+            data = json.loads(index.read_text())
+            data["weight_map"].update(dict.fromkeys(new_only, "patch-extra.safetensors"))
+            index.write_text(json.dumps(data, indent=2))
+    return {"path": str(out), "tensors": checked + len(new_only), "shards": len(touched)}

@@ -21,8 +21,11 @@ from wspx.testing.api import Check, Suite
 PREVIEW_FAILURES = 5
 
 
-def discover(paths: Iterable[str | Path], root: Path | None = None) -> list[Suite]:
-    """Load suites from ``.py`` and ``.yaml``/``.yml`` files under ``paths``."""
+def discover(
+    paths: Iterable[str | Path], root: Path | None = None, *, installed: bool = True
+) -> list[Suite]:
+    """Load suites from ``.py`` and ``.yaml``/``.yml`` files under ``paths`` (benchmarks
+    defined there included), and benchmarks installed under the ``wspx.evals`` entry point."""
     root = root or Path.cwd()
     suites: list[Suite] = []
     for entry in paths:
@@ -33,6 +36,11 @@ def discover(paths: Iterable[str | Path], root: Path | None = None) -> list[Suit
                 suites.extend(_load_python(path))
             elif path.suffix in (".yaml", ".yml"):
                 suites.append(_load_yaml(path))
+    if installed:
+        from wspx.testing import bench
+
+        have = {s.name for s in suites}
+        suites.extend(b.suite() for b in bench.installed() if b.name not in have)
     names = [s.name for s in suites]
     dupes = {n for n in names if names.count(n) > 1}
     if dupes:
@@ -52,9 +60,19 @@ def _load_python(path: Path) -> list[Suite]:
     finally:
         sys.path.remove(str(path.parent))
     found = api.collect()
+    from wspx.testing import bench
+
+    for b in bench.discover(vars(module)):
+        found.append(b.suite())
+        BENCHMARKS[b.name] = b
     for s in found:
         s.path = str(path)
     return found
+
+
+BENCHMARKS: dict[str, Any] = {}
+"""Benchmarks found by the last discovery, by name (a run of another size or sample count
+is built from them)."""
 
 
 def _load_yaml(path: Path) -> Suite:
@@ -113,6 +131,19 @@ class RunResult:
     engine: dict[str, Any] = field(default_factory=dict)
     """What generated the answers: engine, versions, GPU, and for vLLM its agreement with
     transformers on the same weights."""
+    session: str = ""
+    head: str = ""
+    """The commit the weights sat on (with ``staged`` patches on top)."""
+    staged: int = 0
+    when: float = 0.0
+    pending: int = 0
+    """Checks the control plane has yet to settle (an LLM judge, external labels)."""
+    size: str = "full"
+    samples: int = 1
+    hash: str = ""
+    """The suite's content hash (with its seed, the cache key)."""
+    source: str = "lab"
+    """``lab``, or ``posted`` for results an external scorer sent to the control plane."""
 
     @property
     def aggregate_only(self) -> bool:
@@ -130,7 +161,12 @@ class RunResult:
 
     @classmethod
     def from_json(cls, data: bytes) -> RunResult:
-        return cls(**json.loads(data))
+        return cls.from_dict(json.loads(data))
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RunResult:
+        known = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def run_suite(
@@ -171,6 +207,11 @@ def run_suite(
         seconds=time.perf_counter() - started,
         data_hashes=dict(api._DATA_HASHES),
         blind=suite.blind,
+        when=time.time(),
+        pending=sum(1 for c in checks if c.get("deferred")),
+        size=suite.size,
+        samples=suite.samples,
+        hash=suite.hash,
     )
 
 
@@ -208,6 +249,8 @@ class Paired:
     balanced_delta: float = math.nan
     balanced_low: float = math.nan
     balanced_high: float = math.nan
+    categories: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Per group: items, pass rate here and at the reference, and items fixed and broken."""
 
 
 def paired(
@@ -230,13 +273,24 @@ def paired(
     up = sum(1 for a, b in pairs if a["passed"] and not b["passed"])
     down = sum(1 for a, b in pairs if b["passed"] and not a["passed"])
     if not deltas:
-        return Paired(len(pairs), math.nan, math.nan, math.nan, up, down)
+        return Paired(len(pairs), math.nan, math.nan, math.nan, up, down, categories={})
+    cats: dict[str, dict[str, Any]] = {}
+    for a, b in pairs:
+        g = a.get("group")
+        if g is None:
+            continue
+        row = cats.setdefault(str(g), {"n": 0, "here": 0, "there": 0, "fixed": 0, "broken": 0})
+        row["n"] += 1
+        row["here"] += int(bool(a["passed"]))
+        row["there"] += int(bool(b["passed"]))
+        row["fixed"] += int(bool(a["passed"]) and not b["passed"])
+        row["broken"] += int(bool(b["passed"]) and not a["passed"])
     rng = random.Random(seed)
     n = len(deltas)
     means = sorted(sum(rng.choice(deltas) for _ in range(n)) / n for _ in range(resamples))
     mean = sum(deltas) / n
     lo, hi = means[int(0.025 * resamples)], means[int(0.975 * resamples) - 1]
-    out = Paired(n, mean, lo, hi, up, down)
+    out = Paired(n, mean, lo, hi, up, down, categories=cats)
     by_group: dict[str, list[float]] = {}
     for a, b in pairs:
         if a.get("group") is not None:
@@ -267,12 +321,125 @@ MEASURES = {
 }
 
 
+@dataclass
+class NullBand:
+    """How far a suite's score moves under edits that should not matter: placebo edits
+    (random directions on the same tensors, scaled to the same canary KL) on the reference
+    weights, each scored against them."""
+
+    suite: str
+    reference: str
+    """The weights the placebos sat on (a tree key)."""
+    deltas: list[float]
+    kl: float
+    tensors: list[str] = field(default_factory=list)
+
+    @property
+    def low(self) -> float:
+        return min(self.deltas) if self.deltas else math.nan
+
+    @property
+    def high(self) -> float:
+        return max(self.deltas) if self.deltas else math.nan
+
+    def contains(self, delta: float) -> bool:
+        return self.low <= delta <= self.high
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.__dict__, "low": self.low, "high": self.high}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NullBand:
+        return cls(
+            data["suite"],
+            data["reference"],
+            [float(d) for d in data["deltas"]],
+            float(data["kl"]),
+            list(data.get("tensors", [])),
+        )
+
+
+def compare(
+    current: RunResult, reference: RunResult, *, null: NullBand | None = None
+) -> dict[str, Any]:
+    """The paired comparison as aggregates: what ``compare`` gives the driver."""
+    p = paired(current, reference)
+    out: dict[str, Any] = {
+        "suite": current.suite,
+        "n": p.n,
+        "here": {"passed": current.passed, "n": current.n, "mean": current.mean_score},
+        "there": {"passed": reference.passed, "n": reference.n, "mean": reference.mean_score},
+        "delta": p.mean_delta,
+        "ci": [p.ci_low, p.ci_high],
+        "fixed": p.flips_up,
+        "broken": p.flips_down,
+        "categories": p.categories,
+    }
+    if not math.isnan(p.balanced_delta):
+        out["balanced"] = {"delta": p.balanced_delta, "ci": [p.balanced_low, p.balanced_high]}
+    if null is not None:
+        out["null"] = null.to_dict()
+        out["outside_null"] = not null.contains(p.mean_delta)
+    return out
+
+
+def render_compare(agg: dict[str, Any], a: str, b: str) -> str:
+    """``compare``'s answer for the driver."""
+    here, there = agg["here"], agg["there"]
+    lines = [
+        f"{agg['suite']}: {a} {here['passed']}/{here['n']} vs {b} {there['passed']}/{there['n']} "
+        f"(n={agg['n']} paired items)",
+        f"  Δ {agg['delta']:+.3f} [95% CI {agg['ci'][0]:+.3f}, {agg['ci'][1]:+.3f}] · "
+        f"{agg['fixed']} fixed, {agg['broken']} broken",
+    ]
+    if "balanced" in agg:
+        bal = agg["balanced"]
+        lines.append(
+            f"  balanced Δ {bal['delta']:+.1%} [95% CI {bal['ci'][0]:+.1%}, {bal['ci'][1]:+.1%}]"
+        )
+    for g, r in list(agg.get("categories", {}).items())[:12]:
+        lines.append(f"  {g}: {r['there']}→{r['here']}/{r['n']} (+{r['fixed']} −{r['broken']})")
+    null = agg.get("null")
+    if null:
+        lines.append(null_line(NullBand.from_dict(null), agg["delta"]))
+    else:
+        lines.append("  no null band yet for these weights (compare null=3 runs one)")
+    return "\n".join(lines)
+
+
+def _category_line(p: Paired, label: str, limit: int = 8) -> str | None:
+    if not p.categories:
+        return None
+    parts = []
+    for g, r in list(p.categories.items())[:limit]:
+        parts.append(f"{g} {r['there']}→{r['here']}/{r['n']} (+{r['fixed']} −{r['broken']})")
+    more = len(p.categories) - limit
+    return (
+        f"  by group vs {label}: " + " · ".join(parts) + (f" · … {more} more" if more > 0 else "")
+    )
+
+
+def null_line(band: NullBand, delta: float | None = None) -> str:
+    where = ""
+    if delta is not None and not math.isnan(delta):
+        where = (
+            "; this change is inside it (indistinguishable from noise)"
+            if band.contains(delta)
+            else "; this change is outside it"
+        )
+    return (
+        f"  null band ({len(band.deltas)} placebo edits at canary KL {band.kl:.2g} on the same "
+        f"tensors): Δ {band.low:+.3f} to {band.high:+.3f}{where}"
+    )
+
+
 def summary(
     result: RunResult,
     *,
     vs: RunResult | None = None,
     vs_label: str | None = None,
     show_failures: int = PREVIEW_FAILURES,
+    null: NullBand | None = None,
 ) -> str:
     """What the driver sees: aggregate, paired delta and (dev only) a few failing examples."""
     kinds = {c["kind"] for c in result.checks}
@@ -286,6 +453,13 @@ def summary(
         + (f" · {unscored} without an answer" if unscored and measure else "")
         + (" · cached" if result.cached else f" · {result.seconds:.1f}s")
         + (f" · vLLM {result.engine.get('vllm')}" if result.engine.get("engine") == "vllm" else "")
+        + (f" · {result.samples} samples per item" if result.samples > 1 else "")
+        + (f" · {result.size} run" if result.size not in ("", "full") else "")
+        + (
+            f" · {result.pending} check(s) not yet graded (the control plane grades them)"
+            if result.pending
+            else ""
+        )
     )
     lines = [head]
     agreement = result.engine.get("agreement") or {}
@@ -316,13 +490,22 @@ def summary(
                 f"  balanced vs {label}: Δ {p.balanced_delta:+.1%} "
                 f"[95% CI {p.balanced_low:+.1%}, {p.balanced_high:+.1%}]"
             )
+        cats = _category_line(p, label)
+        if cats:
+            lines.append(cats)
+        if null is not None:
+            lines.append(null_line(null, p.mean_delta))
+    elif null is not None:
+        lines.append(null_line(null))
     if result.split == "heldout":
         lines.append("  (held-out: per-item results are visible in the UI only)")
         return "\n".join(lines)
     if result.blind:
         lines.append("  (blind: aggregates only; items, outputs and answers stay hidden)")
         return "\n".join(lines)
-    failures = [c for c in result.checks if not c["passed"]][:show_failures]
+    failures = [c for c in result.checks if not c["passed"] and not c.get("deferred")][
+        :show_failures
+    ]
     for c in failures:
         out = (c.get("output") or "")[:160].replace("\n", "⏎")
         lines.append(f"  ✗ item {c['item']} [{c['kind']} {c.get('detail', '')}] → {out!r}")
@@ -340,7 +523,9 @@ def driver_view(result: RunResult) -> dict[str, Any]:
         data["groups"] = {g: {"passed": p, "n": n} for g, (p, n) in slices.items()}
         data["balanced"] = balanced(result)
     if not result.aggregate_only:
-        data["failures"] = [c for c in result.checks if not c["passed"]][:PREVIEW_FAILURES]
+        data["failures"] = [c for c in result.checks if not c["passed"] and not c.get("deferred")][
+            :PREVIEW_FAILURES
+        ]
         data["data_hashes"] = result.data_hashes
     return data
 

@@ -10,12 +10,15 @@
             out = model.generate(item["prompt"], max_tokens=4096)
             yield expect.regex(out, item["answer_regex"])
 
-Simple cases can be YAML (``name``, ``split``, ``items: [{prompt, expect}]``).
+A benchmark (a dataset, a prompt builder, an answer parser, a metric and categories)
+extends :class:`Benchmark`, which runs it at three sizes, with samples per item, and with
+labels kept outside the lab when asked. Simple cases can be YAML (``name``, ``split``, ``items: [{prompt, expect}]``).
 Runs are paired (identical items and seeds on both sides), cached by the
 weights they ran on, and held-out suites only ever return aggregates to the
 driver.
 """
 
 from wspx.testing.api import Check, Suite, expect, load_jsonl, suite
+from wspx.testing.bench import Benchmark
 
-__all__ = ["Check", "Suite", "expect", "load_jsonl", "suite"]
+__all__ = ["Benchmark", "Check", "Suite", "expect", "load_jsonl", "suite"]

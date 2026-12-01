@@ -482,6 +482,116 @@ def _subspace(deltas: list[TensorDelta], side: str, tol: float = 1e-6) -> torch.
     return basis
 
 
+def placebo_delta(
+    ctx: OpContext, name: str, live: torch.Tensor, *, rel: float, seed: int
+) -> TensorDelta:
+    """A random-direction change to ``name`` of relative norm ``rel``: rank one on a matrix
+    (one expert's, chosen at random, on a stack of experts), dense on a vector."""
+    gen = torch.Generator().manual_seed(int(seed))
+    shape = tuple(ctx.ir.params[name].shape)
+    base = ctx.base_hash(name)
+    if live.dim() <= 1:
+        noise = torch.randn(live.shape, generator=gen)
+        noise *= rel * float(live.norm()) / max(float(noise.norm()), 1e-30)
+        return patch.dense(name, shape, base, noise.to(live.device), kind="dense", op="placebo")
+    index: tuple[Any, ...] = ()
+    mat = live
+    while mat.dim() > 2:  # a stack of experts: one of them
+        pick = int(torch.randint(mat.shape[0], (1,), generator=gen))
+        index = (*index, pick)
+        mat = mat[pick]
+    u = torch.randn(mat.shape[0], generator=gen)
+    v = torch.randn(mat.shape[1], generator=gen)
+    scale = rel * float(mat.norm()) / max(float(u.norm() * v.norm()), 1e-30)
+    full_index = (*index, slice(None), slice(None)) if index else None
+    return patch.lowrank(
+        name, shape, base, u * scale, v, index=full_index, op="placebo", seed=int(seed)
+    )
+
+
+def placebo(
+    ctx: OpContext, targets: Any, *, strength: float = 1e-3, seed: int = 0
+) -> list[TensorDelta]:
+    """A control edit that should not matter: a random direction on each target, of relative
+    norm ``strength`` (rank one on matrices). Score it like any edit to see how far noise
+    alone moves a benchmark; ``test null=N`` and ``compare null=N`` run N of them for you."""
+    return [
+        placebo_delta(ctx, t.param, ctx.weight(t.param), rel=strength, seed=seed * 7919 + i)
+        for i, t in enumerate(ctx.targets(targets))
+    ]
+
+
+def fit_write(
+    ctx: OpContext,
+    target: Any,
+    *,
+    inputs: Any,
+    outputs: Any,
+    rank: int = 1,
+    ridge: float = 1e-3,
+) -> list[TensorDelta]:
+    """Fit a rank-``rank`` change so the weight maps each input to its output:
+    ``(W + Δ) xᵢ ≈ yᵢ``, least squares with a ridge of ``ridge`` (relative to the inputs'
+    scale), the best rank-``rank`` fit kept (reduced-rank regression). ``inputs`` are vectors
+    in the weight's input space and ``outputs`` in its output space (lists of vectors,
+    ``dir:`` handles, or n×d tensors from a script)."""
+    (t,) = ctx.targets(target)
+    in_dim, out_dim = _layout(ctx, t)
+    index = _index(ctx, t)
+    block = select(ctx.weight(t.param), index)
+    free = _free_dims(index)
+    mat = block if free.index(out_dim) == 0 else block.T  # (out, in)
+    x = _rows(ctx, inputs).to(mat.device)
+    y = _rows(ctx, outputs).to(mat.device)
+    n_out, n_in = mat.shape
+    if x.shape[0] != y.shape[0]:
+        raise PatchError(f"fit_write: {x.shape[0]} inputs but {y.shape[0]} outputs")
+    if x.shape[1] != n_in or y.shape[1] != n_out:
+        raise PatchError(
+            f"{t.address}: inputs must be {n_in}-dim (its input space) and outputs {n_out}-dim "
+            f"(its output space); got {x.shape[1]} and {y.shape[1]}"
+        )
+    if rank < 1:
+        raise PatchError("fit_write: rank must be at least 1")
+    residual = y - x @ mat.T  # what each input still misses
+    gram = x.T @ x
+    lam = ridge * float(gram.diagonal().mean().clamp_min(1e-12))
+    full = torch.linalg.solve(gram + lam * torch.eye(n_in, device=x.device), x.T @ residual)
+    # reduced-rank: keep the output directions that carry most of the fitted change
+    _, _, vh = torch.linalg.svd(x @ full, full_matrices=False)
+    keep = vh[: min(rank, vh.shape[0])].T  # (out, k)
+    along = {out_dim: keep, in_dim: full @ keep}
+    return [_lowrank_on(ctx, t, index, along, op="fit_write", rank=int(keep.shape[1]))]
+
+
+def fit_lowrank(
+    ctx: OpContext,
+    targets: Any,
+    *,
+    prompts: list[Any],
+    completions: list[Any],
+    rank: int = 4,
+    steps: int = 30,
+    lr: float = 0.001,
+    decay: float = 0.0001,
+) -> list[TensorDelta]:
+    """Low-rank changes on several linear layers, learnt by gradient steps so the model
+    writes each completion after its prompt. It runs forward and backward passes, so the lab
+    runs it (``edit op="fit_lowrank"``); an op has no model to run."""
+    raise PatchError("fit_lowrank runs in the lab: edit op='fit_lowrank'")
+
+
+def _rows(ctx: OpContext, value: Any) -> torch.Tensor:
+    if isinstance(value, torch.Tensor):
+        return value.detach().float().reshape(-1, value.shape[-1])
+    if isinstance(value, list | tuple) and value and isinstance(value[0], int | float):
+        return ctx.direction(list(value))[None, :]
+    rows = [ctx.direction(v) for v in value]
+    if not rows:
+        raise PatchError("fit_write needs at least one input and output")
+    return torch.stack(rows)
+
+
 BUILTIN: dict[str, Callable[..., list[TensorDelta]]] = {
     "ablate": ablate,
     "set": set_,
@@ -491,6 +601,9 @@ BUILTIN: dict[str, Callable[..., list[TensorDelta]]] = {
     "rank_one_write": rank_one_write,
     "transplant": transplant,
     "orthogonalize": orthogonalize,
+    "placebo": placebo,
+    "fit_write": fit_write,
+    "fit_lowrank": fit_lowrank,
 }
 
 

@@ -145,7 +145,7 @@ class LabServer:
             release_gpu()  # what the call left cached is vLLM's room for its next push
         self.calls += 1
         return {
-            "summary": result.budgeted(),
+            "summary": result.budgeted(self.lab.config.lab.output_chars),
             "data": result.data,
             "handles": result.handles,
             "ok": result.ok,

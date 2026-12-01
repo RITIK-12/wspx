@@ -1,4 +1,8 @@
-"""The suite-author API: ``@suite``, ``expect.*`` and ``load_jsonl``."""
+"""The suite-author API: ``@suite``, ``expect.*`` and ``load_jsonl``.
+
+Benchmarks with a dataset, a prompt builder, an answer parser, a metric and categories extend
+:class:`wspx.testing.bench.Benchmark` instead; it turns them into suites.
+"""
 
 from __future__ import annotations
 
@@ -27,7 +31,9 @@ class Check:
     item: str | None = None
     output: str | None = None
     deferred: dict[str, Any] | None = None
-    """Set for checks resolved outside the lab (LLM judge)."""
+    """Set for checks resolved outside the lab, which has no network and holds no labels:
+    ``{"kind": "judge", ...}`` (an LLM judge) or ``{"kind": "label", ...}`` (graded against
+    labels the control plane keeps). The control plane fills in ``passed`` and ``score``."""
     group: str | None = None
     """A slice of the suite (a class, a source): results report each group's pass rate and
     their mean (balanced accuracy, when the groups are the classes)."""
@@ -51,6 +57,14 @@ class Suite:
     blind: bool = False
     """Aggregates only, like a held-out suite, but meant to be run as often as needed: the
     driver never sees an item, an output or an expected answer."""
+    samples: int = 1
+    """Answers drawn per item (each with a seed of its own); an item scores their mean."""
+    size: str = "full"
+    """``small``, ``subset``, ``full`` or a number of items (a benchmark's run size)."""
+    labels: str = "lab"
+    """``external``: the expected answers live with the control plane, never in the lab."""
+    benchmark: str = ""
+    """The :class:`~wspx.testing.bench.Benchmark` this suite runs (its registered name)."""
 
     @property
     def heldout(self) -> bool:
@@ -70,6 +84,8 @@ class Suite:
         h.update(json.dumps(self.items, sort_keys=True).encode())
         if self.blind:
             h.update(b"blind")
+        if (self.samples, self.size, self.labels) != (1, "full", "lab"):
+            h.update(f"{self.samples}/{self.size}/{self.labels}".encode())
         return h.hexdigest()[:16]
 
 
@@ -175,15 +191,46 @@ class _Expect:
         (positive when it leaned the right way; NaN when it gave no answer)."""
         return Check(bool(correct), float(value), "margin", detail, group=group)
 
-    def judge(self, output: str, rubric: str, *, model: str | None = None) -> Check:
-        """An LLM judge. The lab has no network, so this is resolved by the control plane."""
+    def judge(
+        self, output: str, rubric: str, *, model: str | None = None, group: str | None = None
+    ) -> Check:
+        """An LLM judge scoring ``output`` against ``rubric`` from 0 to 1 (passing at 0.5).
+        The lab has no network: the control plane asks the judge (through the gateway, on
+        this session's spend; ``model`` defaults to the session's driver model) and fills the
+        score in before the result reaches the driver."""
         return Check(
             False,
             math.nan,
             "judge",
             rubric,
             output=output,
-            deferred={"rubric": rubric, "model": model, "output": output},
+            deferred={"kind": "judge", "rubric": rubric, "model": model, "output": output},
+            group=group,
+        )
+
+    def graded(
+        self,
+        answers: str | list[str],
+        *,
+        item: str,
+        grade: str = "exact",
+        group: str | None = None,
+    ) -> Check:
+        """An answer graded against the item's label, which only the control plane holds
+        (``wspx evals labels set <suite> labels.jsonl``): the lab never sees it, so no script
+        can read it. ``grade``: ``exact``, ``normalized`` (case, space and punctuation
+        folded), ``choice`` (the first option letter), ``number`` (within 1e-6 relative) or
+        ``regex`` (the label is a pattern). Several answers (samples) score their mean."""
+        given = [answers] if isinstance(answers, str) else [str(a) for a in answers]
+        return Check(
+            False,
+            math.nan,
+            "graded",
+            grade,
+            item=str(item),
+            output=given[0] if given else "",
+            deferred={"kind": "label", "item": str(item), "answers": given, "grade": grade},
+            group=group,
         )
 
 
