@@ -42,7 +42,12 @@ wspx open                   # watch the session in the browser
 
 `wspx sessions` lists the project's sessions (`--all` for every project). Each
 project has its own current session, which the commands below act on; pass
-`--session` to pick another.
+`--session` to pick another. `wspx new --name … --experiment … --tag …` labels a
+session (`wspx sessions rename` and `tag` change it later; the UI groups sessions
+by experiment). `wspx sessions continue --hours 2` keeps going in the same
+session, with more GPU time, the project's files uploaded again and the driver
+restarted with its last report; `--from <commit>` continues from a commit.
+`wspx sessions fork --from <commit>` starts a child session on a branch of its own.
 
 A session keeps two traces from its start. The leader trace is the driver
 model's: its prompt, each turn's reasoning, text and token counts, and every
@@ -78,11 +83,14 @@ wspx vcs commit -m "Project out the loop direction in L15/L19 down_proj"
 | probe | `trace` | Logit lens per layer call (each pass of a looped layer), routed experts and top writers; diff (`--vs`) and attribution traces |
 | probe | `activations` | Ranks input features by how strongly they fire on prompts |
 | probe | `contrast` | A direction from two prompt sets, and its top writers |
-| edit | `edit` | Stages `ablate`, `set`, `scale`, `project_out`, `bake_steer`, `rank_one_write` or `transplant` (`source="base"` restores weights) |
-| edit | `check` | Static, numeric and smoke diagnostics, each with suggested fixes |
-| keep | `test` | Test suites, paired against another revision |
+| probe | `attention` | Each head's attention on one pass of a layer (`L9@2`): strongest keys, sink share, entropy |
+| probe | `patch` | Activation patching: one site's output (another pass, another prompt) in place of another's |
+| edit | `edit` | Stages `ablate`, `set`, `scale`, `project_out`, `bake_steer`, `rank_one_write`, `transplant` (`source="base"` restores weights), `fit_write` (a rank-k change fitted to input/output pairs), `fit_lowrank` (low-rank changes on several layers by gradient steps) or `placebo` (a random control edit) |
+| edit | `check` | Static, numeric and smoke diagnostics, each with suggested fixes; with vLLM, whether vLLM took the edit |
+| keep | `test` | Test suites, paired against another revision, at a size, with samples per item and a null band |
+| keep | `compare` | The paired change between two weight states: CI, items fixed and broken, per category, against the null band |
 | keep | `vcs` | `status`, `discard`, `diff`, `commit`, `log`, `checkout`, `branch`, `revert`, `bisect`, `blame`, `merge` (strategies include `orthogonalize`) |
-| keep | `export` | Merged safetensors, PEFT adapter, GGUF or a portable bundle |
+| keep | `export` | A patch (the changed tensors only), merged safetensors, PEFT adapter, GGUF or a portable bundle |
 | keep | `run` | A Python script in the lab, with the SDK loaded |
 
 Every tensor has an exact key from the model's module tree: `L19.mlp.down_proj`
@@ -93,7 +101,16 @@ named by its parameter name. Slices pick units (`L19.mlp.down_proj[:, 8812]`,
 names and globs work too. Results come back as handles (`@r1`, `dir:loop`,
 `p_8f2a91c0`) that later commands accept.
 
-## Claude Code and Codex
+## Claude Code, Codex and Gemini CLI
+
+A driver can be an agent CLI, run headless on Modal with wspx's tools only:
+`claude-code:<model>`, `codex:<model>` or `gemini-cli:<model>`
+(`wspx new --driver claude-code:claude-opus-5-5 --hours 2 "…"`). Its requests go
+through wspx's gateway, so your limits apply; it is resumed while time is left,
+stopped if it answers with another model, and its messages, reasoning and token
+use are the session's leader trace.
+
+To drive a session from an agent on your own machine instead:
 
 ```bash
 wspx connect claude         # or: wspx connect codex
@@ -136,8 +153,37 @@ def math_finishes(model):
         yield expect.regex(out, item["answer_regex"])
 ```
 
+A benchmark extends `wspx.testing.Benchmark`: it gives its items, how an item
+becomes a prompt, how an answer is read and scored, and each item's category.
+
+```python
+from wspx.testing import Benchmark
+
+
+class Capitals(Benchmark):
+    name = "capitals"
+    temperature = 0.7
+
+    def items(self):
+        return load_rows()  # each {"id", "prompt", "label", "category"}
+
+    def score(self, item, answer):
+        return float(item["label"] in answer)
+```
+
+`wspx test capitals --size small --samples 4` runs its first 20 items (`subset`
+is 100, `full` all) with four answers each, each sampled with a seed of its own.
+Benchmarks are also found under the `wspx.evals` entry point. With
+`labels = "external"`, the items carry no labels: `wspx evals labels set capitals
+labels.jsonl` gives them to the control plane, which grades the lab's answers, so
+nothing in the lab can read them. `wspx evals post run.json` adds results from a
+scorer of your own.
+
 `wspx test --vs <revision>` runs them item by item against another revision and
-reports confidence intervals. Suites with `split="heldout"` show the agent only
+reports confidence intervals. `--null 3` adds three placebo edits (random
+directions on the same tensors, at the same canary KL) to show how far noise
+alone moves the score; `wspx compare <suite>` gives the paired change against
+the parent with that band. Suites with `split="heldout"` show the agent only
 aggregate scores. `@suite(blind=True)` does the same for a suite the agent may run
 as often as it likes. A check's `group` (say, the class) adds a pass rate per
 group and balanced accuracy. The built-in `canary` and `regression` suites need no
@@ -168,6 +214,20 @@ answers = model.generate_many([q] * 8, max_tokens=64, watch=["yes", "no"])
 A video is `{"type": "video", "video": "clip.mp4"}` or a list of frame files.
 `generate_many` batches greedy answers and records the log-probability of the
 watched tokens at each step.
+
+## Export
+
+```bash
+wspx export                      # a patch: the changed tensors and a manifest
+wspx export --kind merged --name full
+wspx export get <name>           # download it
+wspx apply base/ patch/ out/     # the base checkpoint with the patch in it
+wspx export --hf-repo you/name   # also push it to the Hub (private; asks you to confirm)
+```
+
+Exports run outside the lab, on Modal, and are kept for you. A patch holds the
+changed rows of the checkpoint tensors an edit touched, in the checkpoint's own
+format, and `wspx apply` writes what a merged export would.
 
 ## Configuration
 

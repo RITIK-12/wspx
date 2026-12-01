@@ -22,7 +22,8 @@ The tools come in groups; each description starts with its group.
 2. **[inspect] show / grep** — arithmetic on the weights, no forward pass.
    - `grep 'writes(" Wait") > 0.3' --in 'L*.mlp.down_proj'` ranks the units that
      write a token; expert tensors are split per expert.
-3. **[probe] generate / trace / activations / contrast** — these run the model.
+3. **[probe] generate / trace / activations / contrast / attention / patch** — these
+   run the model.
    - `trace` shows the logit lens over each layer call's output in run order (a
      looped layer gets a row per pass, `L6@2`), the experts routed on each call,
      and top writer units; `--vs` diffs two commits; a reference input gives an
@@ -30,15 +31,26 @@ The tools come in groups; each description starts with its group.
    - `activations` ranks the input features of matrices by how strongly they fire
      on prompts.
    - `contrast` builds a direction from two prompt sets and lists its top writers.
+   - `attention --layer L6@2` shows each head's keys on one pass (sinks included);
+     `patch` runs a prompt with one site's output replaced by another pass's (or
+     another prompt's), e.g. `--source resid.L6@1 --target resid.L6@3`.
 4. **[edit] edit / check** — stage an op (`project_out`, `ablate`, `scale`,
-   `bake_steer`, `rank_one_write`, `transplant`, …), checked statically and
-   numerically before it is staged; then `check` it: KL against the base on a
-   canary (and an image canary on a vision-language model), perplexity and
-   degenerate output.
-5. **[keep] test / vcs / export** — `test --vs base` for paired deltas; commits
+   `bake_steer`, `rank_one_write`, `transplant`, `fit_write` to fit a rank-k change
+   to input/output pairs, `fit_lowrank` to learn low-rank changes on several layers
+   from prompts and completions, `placebo` for a control, …), checked statically
+   and numerically before it is staged; then `check` it: KL against the base on a
+   canary (and an image canary on a vision-language model), perplexity, degenerate
+   output and, with vLLM, whether vLLM took the edit (E111 if not: tests then
+   refuse to run). `arch` lists what each precision does to each stored format
+   (quantized experts are re-encoded in their format, with the share kept reported).
+5. **[keep] test / compare / vcs / export** — `test --vs base` for paired deltas;
+   `compare` gives the change against the parent with its CI, flips and categories,
+   and `--null 3` the noise band of three placebo edits: a change inside the band
+   is noise. Benchmarks run `--size small` for screening and `--samples k`. Commits
    run check first. `vcs discard` drops staged patches; `vcs revert` undoes a
    commit (exactly). Use branches for experiments, `vcs diff` and `vcs bisect`
-   when something regresses.
+   when something regresses. A `run` script's full output is paged with
+   `run output=<id> page=N`.
 
 ## Keys and handles
 
