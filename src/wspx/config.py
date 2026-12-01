@@ -145,11 +145,26 @@ class VllmSection(_Section):
     args: list[str] = Field(default_factory=list)
     """Further engine arguments, as on the ``vllm serve`` command line."""
     agreement_prompts: int = Field(default=4, ge=0, le=32)
-    """Greedy prompts compared between transformers and vLLM when the lab starts."""
-    check_pushes: bool = False
-    """Compare the two again after every push of edited weights. The lab holds no copy of the
-    model (vLLM does), so transformers' side streams the checkpoint a layer at a time:
-    seconds per check on a large model."""
+    """Canary prompts compared between transformers and vLLM: greedy answers when the lab
+    starts, and the first token after every push."""
+    check_pushes: bool = True
+    """Check every push of edited weights on the canary (text, and an image on a vision
+    model): vLLM must move from the base as transformers did. A push that fails it is
+    reported, and tests, evals and scripts refuse to generate on those weights. One forward
+    pass per canary on each engine (transformers streams a weightless lab's checkpoint a
+    layer at a time: seconds on a large model)."""
+    max_disagreement: float = Field(default=0.05, gt=0)
+    """First-token KL between the engines on the canary above which (and above five times
+    their disagreement on the base weights) they are taken not to serve the same weights."""
+    sleep_for_probes: Literal["auto", "always", "never"] = "auto"
+    """vLLM's GPU memory for probes (trace, activations, contrast, attention, patch): ``auto``
+    puts vLLM to sleep (its weights to host memory, its KV cache freed) when a probe runs out
+    of GPU memory, and retries; ``always`` before every probe; ``never`` leaves it awake
+    (and starts vLLM without sleep mode). Waking takes seconds; edits pushed stay."""
+    batch_invariant: bool = False
+    """vLLM's batch-invariant kernels (``VLLM_BATCH_INVARIANT=1``): a request's logits do not
+    depend on what else is in its batch, so an item samples the same in a batch of 1 and of
+    400. Slower, and only where this vLLM build has such kernels for the model's layers."""
 
 
 class LabSection(_Section):
@@ -177,6 +192,14 @@ class LabSection(_Section):
     max_gpu_time: Duration | None = None
     """GPU time a session may use over all its labs, load time included; then its driver and
     lab stop."""
+    trace_records: int = Field(default=200, ge=1, le=100_000)
+    """The open model's exchanges shown per tool call in the trace (every one is kept in
+    full, for the UI to load)."""
+    trace_chars: int = Field(default=8000, ge=200, le=1_000_000)
+    """Characters shown per prompt or output in the trace: its start and its end."""
+    output_chars: int = Field(default=12_000, ge=2_000, le=200_000)
+    """Characters of a tool's answer the driver gets. A ``run`` script's full output is kept
+    and paged (``run output=<id> page=N``)."""
 
 
 class LoopGuardSection(_Section):
@@ -188,7 +211,9 @@ class LoopGuardSection(_Section):
 
 
 class CheckSection(_Section):
-    max_rel_norm: float = Field(default=0.05, gt=0)
+    max_rel_norm: float = Field(default=0.5, gt=0)
+    """A relative norm change above this is a warning (W201); below it, check reports the
+    number only. What an edit does to the model is measured on the canary (W301)."""
     max_canary_kl: float = Field(default=0.10, gt=0)
     subulp_error_at: float = Field(default=0.5, gt=0, le=1)
     warn_dense_fraction: float = Field(default=0.05, gt=0, le=1)

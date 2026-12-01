@@ -8,7 +8,9 @@ prompts, ``run`` scripts' batches) goes through the lab's engine, so with
 
 from __future__ import annotations
 
-import re
+import contextlib
+import hashlib
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -143,8 +145,36 @@ class Engine:
         """How a result line names the engine (empty for the default)."""
         return ""
 
+    def served_check(self, text: Text) -> dict[str, Any] | None:
+        """Whether what generates serves the weights transformers holds (``None``: it is
+        transformers itself)."""
+        return None
+
+    def require_served(self) -> None:
+        """Refuse to generate on weights the engine is not known to serve."""
+        return None
+
+    def can_sleep(self) -> bool:
+        return False
+
+    def asleep(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    def probe_room(self) -> contextlib.AbstractContextManager[None]:
+        """GPU memory for a probe (transformers' forward and backward passes): an engine
+        beside the lab gives back what it holds while the probe runs."""
+        return contextlib.nullcontext()
+
     def close(self) -> None:
         return None
+
+
+def item_seed(seed: int, prompt: Any) -> int:
+    """A sampling seed for one item: the call's seed and the item itself, so the item draws
+    the same sample in any batch, at any position, and two items do not share a draw."""
+    raw = prompt if isinstance(prompt, str) else json.dumps(prompt, sort_keys=True, default=str)
+    digest = hashlib.sha256(f"{int(seed)}\0{raw}".encode()).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 
 def gpu_name(device: torch.device | str) -> str | None:
@@ -165,13 +195,11 @@ def agreement_prompts(text: Text, ir: Any, n: int) -> list[Prompt]:
     return [torch.randint(0, vocab, (16,), generator=gen).tolist() for _ in range(n)]
 
 
-_THINK = re.compile(r"^\s*(?:<think>)?(?P<reasoning>.*?)</think>\s*(?P<answer>.*)$", re.S)
-
-
 def split_reasoning(text: str) -> tuple[str | None, str]:
-    """``(reasoning, answer)``: a reasoning model's thinking ends at ``</think>`` (the
-    chat template may open it in the prompt); text without one is all answer."""
-    m = _THINK.match(text)
-    if m is None:
-        return None, text.strip()
-    return m.group("reasoning").strip(), m.group("answer").strip()
+    """``(reasoning, answer)`` out of a generation's text with its special tokens: thinking
+    in ``<think>`` (the chat template may open it in the prompt), an analysis channel, or a
+    special-token message that names thinking or reasoning; text without one is all answer."""
+    from wspx.lab.model_io import split_output
+
+    parts = split_output(text)
+    return parts["reasoning"], str(parts["answer"]).strip()

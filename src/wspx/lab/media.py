@@ -251,6 +251,8 @@ class Media:
     def _image(self, ref: Any) -> Any:
         from PIL import Image
 
+        if isinstance(ref, Image.Image):  # wspx's own prompts (the image canary)
+            return ref.convert("RGB")
         with Image.open(self.path(ref)) as im:
             return im.convert("RGB")
 
@@ -319,10 +321,12 @@ def probe_inputs(processor: Any, device: torch.device | str) -> dict[str, Any] |
     )
 
 
-def canary_inputs(processor: Any, device: torch.device | str) -> dict[str, Any] | None:
-    """The image canary ``check`` compares with the base: a fixed patterned image (four
-    coloured quadrants over a gradient), so edits to the vision tower show in the logits.
-    ``None`` without an image processor."""
+CANARY_QUESTION = "Describe the colours and their layout."
+
+
+def canary_image() -> Any:
+    """A fixed patterned image (four coloured quadrants over a gradient): edits to the vision
+    tower show in the logits of a prompt that holds it. ``None`` without Pillow."""
     try:
         from PIL import Image
     except ImportError:
@@ -340,7 +344,37 @@ def canary_inputs(processor: Any, device: torch.device | str) -> dict[str, Any] 
             for x in range(side)
         ]
     )
-    return _image_inputs(processor, image, device, "Describe the colours and their layout.")
+    return image
+
+
+def canary_inputs(processor: Any, device: torch.device | str) -> dict[str, Any] | None:
+    """The image canary ``check`` compares with the base, as the processor's inputs.
+    ``None`` without an image processor."""
+    image = canary_image()
+    if image is None:
+        return None
+    return _image_inputs(processor, image, device, CANARY_QUESTION)
+
+
+def image_canary(media: Media | None) -> dict[str, Any] | None:
+    """The image canary as a prompt (both engines take it), or ``None`` for a model without
+    an image processor."""
+    if media is None or getattr(media.processor, "image_processor", None) is None:
+        return None
+    image = canary_image()
+    if image is None:
+        return None
+    return {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": CANARY_QUESTION},
+                ],
+            }
+        ]
+    }
 
 
 def _image_inputs(

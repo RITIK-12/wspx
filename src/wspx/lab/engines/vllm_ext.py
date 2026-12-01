@@ -19,6 +19,22 @@ their tensors:
 - the attention's shifted relative projection and the loop's message queries are derived
   from their weights again after an update, copied into the tensors already there.
 
+Two ways vLLM's layerwise reload drops an update without a word, both seen live on
+Inkling-2-Mini (four full evals measured the parent's weights):
+
+- it hands a buffered tensor back to a parameter's loader as the argument named ``param``;
+  a loader whose first argument has another name (Inkling2Attention's ``q_scale`` and
+  ``r_scale``: ``lambda p, w: ...``) is then called with the placeholder it was first given
+  and writes there. Every such loader is given a ``param`` first argument here;
+- a model whose ``load_weights`` copies into parameters itself, past their loaders (the
+  Inkling2 vision tower's ``default_weight_loader(params[name], w)``), copies into the
+  placeholders the reload put in their place, and the reload then puts the old tensors back.
+  Plain modules loaded that way (no quantization to redo) are kept out of the reload, so the
+  copies land in the tensors vLLM runs on; others are reported.
+
+After each update, the modules that were sent tensors and loaded none are reported
+(``wspx_last_update``), so the lab fails the push instead of serving the parent.
+
 Like the worker, it runs with vLLM's own Python and imports nothing from wspx.
 """
 
@@ -26,7 +42,8 @@ from __future__ import annotations
 
 import contextlib
 import functools
-from collections.abc import Iterable
+import inspect
+from collections.abc import Callable, Iterable
 from typing import Any
 
 MISSING = ("Missing checkpoint tensors",)
@@ -205,6 +222,10 @@ def _patch_finish() -> bool:
 
     @functools.wraps(original)
     def finish_reload(model: Any, model_config: Any, device: Any) -> Any:
+        DROPPED.clear()
+        DROPPED.extend(_dropped(model))  # before the reload puts the old tensors back
+        LAST.clear()
+        LAST.update(sent=len(SENT), dropped=list(DROPPED), unreloadable=sorted(UNRELOADABLE))
         out = original(model, model_config, device)  # reruns modules' own processing
         SENT.clear()
         _TOUCHED.clear()
@@ -243,6 +264,108 @@ SOURCES: dict[str, set[str]] = {}
 """vLLM parameter → the checkpoint tensors the cold start loaded into it."""
 SENT: set[str] = set()
 """Checkpoint tensors the update running now has delivered."""
+DROPPED: list[str] = []
+"""Modules the last update sent tensors to that loaded none of them (the reload put their
+old tensors back), with the checkpoint tensors lost."""
+LAST: dict[str, Any] = {}
+"""What the last update did: tensors sent, modules dropped."""
+UNRELOADABLE: set[str] = set()
+"""Modules whose weights the model copies in past their loaders and that need processing
+after loading, so they cannot be kept out of the reload: an update to them is lost."""
+NAMED: list[str] = []
+"""Parameters whose loader was given a first argument named ``param``."""
+KEPT_OUT: list[str] = []
+"""Plain modules loaded past their loaders, kept out of the layerwise reload."""
+
+
+def _first_arg(loader: Any) -> str | None:
+    try:
+        params = list(inspect.signature(loader).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    if not params or params[0].kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return None
+    return params[0].name
+
+
+def _param_named(loader: Callable[..., Any]) -> Callable[..., Any]:
+    """``loader`` with its first argument named ``param``: vLLM's reload replaces the
+    argument of that name with the tensor it means to load into. No ``functools.wraps``:
+    ``inspect.signature`` would follow ``__wrapped__`` back to the old name."""
+
+    def weight_loader(param: Any, *args: Any, **kwargs: Any) -> Any:
+        return loader(param, *args, **kwargs)
+
+    weight_loader._wspx_named = loader  # type: ignore[attr-defined]
+    return weight_loader
+
+
+def _name_loaders(model: Any) -> list[str]:
+    done = []
+    for pname, param in model.named_parameters():
+        loader = getattr(param, "weight_loader", None)
+        if loader is None or getattr(loader, "_wspx_named", None) is not None:
+            continue
+        first = _first_arg(loader)
+        if first is None or first == "param":
+            continue
+        if _set_loader(param, _param_named(loader)):
+            done.append(pname)
+    return done
+
+
+def _plain(module: Any) -> bool:
+    """No weight processing after loading: no quantization method beyond plain, and no
+    processing of its own."""
+    method = getattr(module, "quant_method", None)
+    if method is not None and type(method).__name__ != "UnquantizedLinearMethod":
+        return False
+    return "process_weights_after_loading" not in type(module).__dict__
+
+
+def _keep_out_direct(model: Any) -> None:
+    """Modules whose parameters the cold start filled past their loaders: out of the
+    layerwise reload when plain (copies then land in the tensors vLLM runs on)."""
+    loaded = set(SOURCES)
+    for mname, module in model.named_modules():
+        prefix = f"{mname}." if mname else ""
+        own = [n for n, _ in module.named_parameters(recurse=False)]
+        direct = [n for n in own if prefix + n not in loaded]
+        if not own or not direct or getattr(module, "_skip_layerwise_reload", False):
+            continue
+        if _plain(module):
+            module._skip_layerwise_reload = True
+            KEPT_OUT.append(mname)
+        else:
+            UNRELOADABLE.add(mname)
+
+
+def _dropped(model: Any) -> list[str]:
+    """Modules this update sent tensors to that loaded none of them."""
+    try:
+        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+    except Exception:
+        return []
+    out = []
+    for name, module in model.named_modules():
+        info = LAYERWISE_INFO.get(module)
+        if info is None or not info.can_load() or info.kernel_tensors is None:
+            continue
+        if info.load_numel > 0 or not info.load_numel_total:
+            continue
+        prefix = f"{name}." if name else ""
+        lost = sorted(
+            ck
+            for n, _ in module.named_parameters(recurse=False)
+            for ck in SOURCES.get(prefix + n, ())
+            if ck in SENT
+        )
+        if lost:
+            out.append(f"{name} ({type(module).__name__}): {', '.join(lost[:4])}")
+    return out
 
 
 def _set_loader(p: Any, loader: Any) -> bool:
@@ -320,6 +443,10 @@ def _patch_cold_start() -> bool:
                     _set_loader(param, loader)
             by_storage.clear()
             model._wspx_cold_loaded = seen
+            with contextlib.suppress(Exception):
+                NAMED.extend(_name_loaders(model))
+            with contextlib.suppress(Exception):
+                _keep_out_direct(model)
             updating = model.load_weights
 
             def delivered(weights: Any) -> Any:
@@ -346,6 +473,19 @@ class WspxWorkerExtension:
 
     def wspx_patched_loaders(self) -> list[str]:
         return list(PATCHED)
+
+    def wspx_last_update(self) -> dict[str, Any]:
+        """What the last update did: tensors sent, and modules sent tensors that loaded none."""
+        return dict(LAST)
+
+    def wspx_load_report(self) -> dict[str, list[str]]:
+        """How this model's weights reach vLLM in an update: loaders given a ``param``
+        argument, plain modules kept out of the reload, and modules an update cannot reach."""
+        return {
+            "named": list(NAMED),
+            "kept_out": list(KEPT_OUT),
+            "unreachable": sorted(UNRELOADABLE),
+        }
 
     def wspx_incomplete(self) -> dict[str, list[str]]:
         """Modules an update running now has given only part of their tensors (finishing

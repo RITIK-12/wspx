@@ -411,22 +411,38 @@ def generate_scored(
     b = text.batch(prompts, device)
     ids, mask = b
     torch.manual_seed(seed)
-    kwargs: dict[str, Any] = {"max_new_tokens": max_tokens, "pad_token_id": text.pad_id}
-    if temperature > 0:
-        kwargs.update(do_sample=True, temperature=temperature, top_p=top_p, top_k=0)
-    else:
-        kwargs.update(do_sample=False, temperature=None, top_p=None, top_k=None)
+    # sampling is done here, one generator per row seeded from the row's own prompt, so an
+    # item draws the same sample whatever else is in its batch; generate then picks it
+    kwargs: dict[str, Any] = {
+        "max_new_tokens": max_tokens,
+        "pad_token_id": text.pad_id,
+        "do_sample": False,
+        "temperature": None,
+        "top_p": None,
+        "top_k": None,
+    }
     steps: list[torch.Tensor] = []
-    if watch:
-        from transformers import LogitsProcessorList
+    index = torch.tensor(list(watch), device=device) if watch else None
+    processors: list[Any] = []
+    if temperature > 0:
+        from wspx.lab.engines import item_seed
 
-        index = torch.tensor(list(watch), device=device)
+        processors.append(
+            RowSampler(
+                [item_seed(seed, p) for p in prompts], temperature, top_p, steps=steps, index=index
+            )
+        )
+    elif index is not None:
 
         def record(_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
             steps.append(torch.log_softmax(scores.float(), dim=-1)[:, index])
             return scores
 
-        kwargs["logits_processor"] = LogitsProcessorList([record])
+        processors.append(record)
+    if processors:
+        from transformers import LogitsProcessorList
+
+        kwargs["logits_processor"] = LogitsProcessorList(processors)
     started = time.perf_counter()
     with torch.no_grad():
         sequences = model.generate(  # type: ignore[operator]
@@ -450,6 +466,46 @@ def generate_scored(
             seconds=seconds,
         )
     return rows
+
+
+class RowSampler:
+    """Temperature and top-p sampling with a generator per row, as a logits processor that
+    leaves only the drawn token: greedy decoding then takes it. The watched tokens' log
+    probabilities are those of the distribution drawn from."""
+
+    def __init__(
+        self,
+        seeds: list[int],
+        temperature: float,
+        top_p: float,
+        *,
+        steps: list[torch.Tensor] | None = None,
+        index: torch.Tensor | None = None,
+    ) -> None:
+        self.seeds, self.temperature, self.top_p = seeds, temperature, top_p
+        self.steps, self.index = steps, index
+        self.gens: list[torch.Generator] | None = None
+
+    def __call__(self, _ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        logits = scores.float() / self.temperature
+        if self.top_p < 1.0:
+            ordered, order = logits.sort(dim=-1, descending=True)
+            cum = ordered.softmax(-1).cumsum(-1)
+            drop = cum - ordered.softmax(-1) > self.top_p  # keep the token that crosses top_p
+            ordered = ordered.masked_fill(drop, -math.inf)
+            logits = torch.full_like(logits, -math.inf).scatter(-1, order, ordered)
+        logp = torch.log_softmax(logits, dim=-1)
+        if self.steps is not None and self.index is not None:
+            self.steps.append(logp[:, self.index])
+        if self.gens is None:
+            self.gens = [torch.Generator(device=scores.device).manual_seed(s) for s in self.seeds]
+        probs = logp.exp()
+        out = torch.full_like(scores, -math.inf)
+        for row in range(scores.shape[0]):
+            gen = self.gens[row] if row < len(self.gens) else None
+            pick = torch.multinomial(probs[row], 1, generator=gen)
+            out[row, pick] = 0.0
+        return out
 
 
 def _stop_ids(model: torch.nn.Module, text: Text) -> set[int]:

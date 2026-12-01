@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -38,8 +39,8 @@ import torch
 from wspx.config import VllmSection
 from wspx.errors import WspxError
 from wspx.lab import analysis, checkpoint
-from wspx.lab.engines import Engine, Rows, agreement_prompts
-from wspx.lab.media import is_media
+from wspx.lab.engines import Engine, Rows, agreement_prompts, item_seed
+from wspx.lab.media import image_canary, is_media
 from wspx.lab.offload import device_of, release_gpu
 from wspx.lab.text import Prompt, Text
 from wspx.lab.tree import TreeState, WorkingTree
@@ -51,6 +52,11 @@ VLLM_PYTHON = os.environ.get("WSPX_VLLM_PYTHON", "/opt/vllm/bin/python")
 READY_TIMEOUT_S = 45 * 60
 AGREEMENT_TOKENS = 16
 AGREEMENT_TOP = 20
+SERVED_MIN_SHIFT = 2e-3
+"""A canary shift (first-token KL from the base) below this cannot tell an edit that reached
+vLLM from one that did not."""
+SERVED_SHARE = 0.25
+"""An edit has reached vLLM when vLLM's canary moved at least this share of transformers'."""
 
 # Engine arguments vLLM's own recipes give a model type (``recipes/models/...``).
 RECIPES: dict[str, tuple[list[str], dict[str, str]]] = {
@@ -100,6 +106,8 @@ class IPCTransport(Transport):
     _inited: bool = False
     reported: list[str] = field(default_factory=list)
     """The modules vLLM last reported as given only part of their tensors."""
+    finished: dict[str, Any] = field(default_factory=dict)
+    """The worker's answer to the last update's finish: modules it dropped, caches reset."""
 
     def send(
         self,
@@ -138,7 +146,7 @@ class IPCTransport(Transport):
             with contextlib.suppress(Exception):
                 _post(http, "/weights/finish", {"version": f"{version}-failed"})
             raise
-        _post(http, "/weights/finish", {"version": version})
+        self.finished = _post(http, "/weights/finish", {"version": version}) or {}
         torch.cuda.ipc_collect()  # type: ignore[no-untyped-call]
         return sent, used
 
@@ -434,6 +442,17 @@ class VLLMEngine(Engine):
         """Pushes also send what lies outside the layer stacks (a model whose vLLM loader
         maps such tensors into every layer), learned from vLLM on the first push."""
         self.agreement: dict[str, Any] | None = None
+        """Greedy answers of both engines compared when the lab starts (``weights``: at which)."""
+        self.served: dict[str, Any] | None = None
+        """The last push checked on the canary: did vLLM move as transformers did
+        (``ok``), at which weights (``weights``)."""
+        self._served_ref: dict[str, dict[str, Any]] | None = None
+        """Per canary (text, image): the watched tokens and both engines' first-token
+        log-probabilities on the base weights."""
+        self.dropped: dict[str, str] = {}
+        """Lab tensors whose last push vLLM's reload dropped, and why."""
+        self.resets: dict[str, str] = {}
+        """Caches the last push reset in vLLM (prefix, multimodal, encoder) and how it went."""
         self.proc: subprocess.Popen[bytes] | None = None
         self.log = log
         self.plan = plan
@@ -486,6 +505,7 @@ class VLLMEngine(Engine):
             "--logprobs-mode", "processed_logprobs",
             "--generation-config", "auto",
             "--seed", "0",
+            *(["--enable-sleep-mode"] if self.settings.sleep_for_probes != "never" else []),
             *(["--trust-remote-code"] if trust_remote_code else []),
             *recipe_args,
             *(self._speculative() if self.settings.speculative else []),
@@ -506,6 +526,7 @@ class VLLMEngine(Engine):
             "VLLM_RELOAD_MODE": "layerwise",
             "HF_HUB_OFFLINE": "1",
             "PYTHONNOUSERSITE": "1",
+            **({"VLLM_BATCH_INVARIANT": "1"} if self.settings.batch_invariant else {}),
             # only the extension: the lab's packages must not shadow vLLM's
             "PYTHONPATH": str(folder),
         }
@@ -618,6 +639,8 @@ class VLLMEngine(Engine):
         self.held = TreeState()
         self.stale = False
         self.agreement = None
+        self.served = None
+        self.dropped = {}
         self.restarts += 1
         self.notes.append(f"vLLM was restarted ({why}); it holds the base checkpoint again")
 
@@ -659,14 +682,8 @@ class VLLMEngine(Engine):
         """The checkpoint tensors ``need`` names, at their current values: converted from
         the tensors the lab holds that produce them, or as the source stores them."""
         served = self.tree.served
-        if self._producers is None:
-            self._producers = {}
-            for n in self._names:
-                shape = self._shape(n)
-                for ck in checkpoint.names_in_checkpoint(self.model, n, shape):
-                    fmt = served.formats.get(ck) if served is not None else None
-                    for part in fmt.parts if fmt is not None else [ck]:
-                        self._producers.setdefault(part, n)
+        self._producer_map()
+        assert self._producers is not None
         by_lab: dict[str, set[str]] = {}
         stored: list[str] = []
         for ck in need:
@@ -852,6 +869,7 @@ class VLLMEngine(Engine):
                 raise WspxError(f"{first}\nafter restarting vLLM, again: {again}") from exc
         finally:
             release_gpu()
+        self._after_update(state)
         if used:
             self.with_outside = True
             seen = ", ".join(getattr(self.transport, "reported", [])[:3])
@@ -872,6 +890,215 @@ class VLLMEngine(Engine):
         }
         self.syncs.append(record)
         return record
+
+    def _after_update(self, state: TreeState) -> None:
+        """What the worker said about the update: modules its reload dropped (the lab tensors
+        behind them are named) and the caches it reset."""
+        finished = getattr(self.transport, "finished", None) or {}
+        self.resets = dict(finished.get("resets") or {})
+        update = finished.get("update") or {}
+        dropped = list(update.get("dropped") or [])
+        self.dropped = {}
+        if not dropped:
+            return
+        lost = {
+            ck.strip()
+            for line in dropped
+            for ck in line.split(": ", 1)[-1].split(",")
+            if ck.strip()
+        }
+        self._producer_map()
+        assert self._producers is not None
+        for ck in sorted(lost):
+            producer = self._producers.get(ck)
+            if producer is not None:
+                self.dropped.setdefault(producer, ck)
+        edited = state.tensors()
+        hit = sorted(n for n in self.dropped if n in edited)
+        note = "vLLM's reload dropped " + "; ".join(dropped[:3])
+        if note not in self.notes:
+            self.notes.append(note)
+        if hit:
+            raise WspxError(
+                f"vLLM did not take the edit to {', '.join(hit[:4])}: its reload loaded none of "
+                f"the tensors sent ({'; '.join(dropped[:3])}), so it would serve the parent's "
+                "weights. Discard the edit, or use engine = 'hf' to test it"
+            )
+
+    def _producer_map(self) -> None:
+        if self._producers is not None:
+            return
+        served = self.tree.served
+        self._producers = {}
+        for n in self._names:
+            shape = self._shape(n)
+            for ck in checkpoint.names_in_checkpoint(self.model, n, shape):
+                fmt = served.formats.get(ck) if served is not None else None
+                for part in fmt.parts if fmt is not None else [ck]:
+                    self._producers.setdefault(part, n)
+
+    # ------------------------------------------------------------------ served check
+
+    def _canaries(self, text: Text) -> list[tuple[str, list[Prompt]]]:
+        out: list[tuple[str, list[Prompt]]] = []
+        n = self.settings.agreement_prompts
+        if n:
+            out.append(("text", agreement_prompts(text, self.ir, n)))
+        image = image_canary(text.media)
+        if image is not None:
+            out.append(("image", [image]))
+        return out
+
+    def _hf_first(self, text: Text, prompts: Sequence[Prompt]) -> torch.Tensor:
+        batch = text.batch(prompts, device_of(self.model))
+        with torch.no_grad():
+            logits = analysis.forward(self.model, self.ir, batch.ids, batch.mask, batch.extra)
+        return torch.log_softmax(logits[:, -1].float(), dim=-1).cpu()
+
+    def _vl_first(
+        self, text: Text, prompts: Sequence[Prompt], watch: list[int]
+    ) -> list[list[float]]:
+        rows = self._rows(
+            text, prompts, max_tokens=1, temperature=0.0, top_p=1.0, seed=0, watch=watch
+        )
+        return [list(steps[0]) if steps else [-math.inf] * len(watch) for _, steps in rows]
+
+    def _reference(self, text: Text) -> None:
+        """Both engines on the base weights (vLLM holds them), per canary: what each later
+        push is measured from."""
+        current = self.tree.state
+        self.tree.checkout(TreeState())
+        ref: dict[str, dict[str, Any]] = {}
+        try:
+            with _io(text, "served check (base)"):
+                for kind, prompts in self._canaries(text):
+                    hf = self._hf_first(text, prompts)
+                    watch = sorted({int(i) for row in hf.topk(AGREEMENT_TOP).indices for i in row})
+                    ref[kind] = {
+                        "prompts": prompts,
+                        "watch": watch,
+                        "hf": hf[:, watch].tolist(),
+                        "vl": self._vl_first(text, prompts, watch),
+                    }
+        finally:
+            self.tree.checkout(current)
+        self._served_ref = ref
+
+    def verify(self, text: Text) -> dict[str, Any] | None:
+        """Whether vLLM took what transformers holds now: on each canary, how far each engine
+        moved from its own base (first-token KL over the watched tokens) and how far apart
+        they are. An edit that moved transformers and not vLLM never reached vLLM."""
+        if not self._served_ref:
+            return None
+        canaries: dict[str, Any] = {}
+        failed: list[str] = []
+        with _io(text, "served check"):
+            for kind, ref in self._served_ref.items():
+                watch = ref["watch"]
+                hf = self._hf_first(text, ref["prompts"])[:, watch].tolist()
+                vl = self._vl_first(text, ref["prompts"], watch)
+                staged = _mean_kl(ref["hf"], hf)
+                served = _mean_kl(ref["vl"], vl)
+                gap = _mean_kl(hf, vl)
+                base_gap = _mean_kl(ref["hf"], ref["vl"])
+                row = {
+                    "staged_kl": round(staged, 6),
+                    "served_kl": round(served, 6),
+                    "gap": round(gap, 6),
+                    "base_gap": round(base_gap, 6),
+                }
+                measurable = staged >= max(SERVED_MIN_SHIFT, 3 * base_gap)
+                row["measurable"] = measurable
+                if measurable and served < SERVED_SHARE * staged:
+                    failed.append(
+                        f"on the {kind} canary transformers moved KL {staged:.3g} from the base "
+                        f"and vLLM {served:.2g}"
+                    )
+                elif gap > max(self.settings.max_disagreement, 5 * base_gap):
+                    failed.append(
+                        f"on the {kind} canary the engines disagree (first-token KL {gap:.3g}; "
+                        f"{base_gap:.2g} on the base weights)"
+                    )
+                canaries[kind] = row
+        ok = not failed
+        result = {
+            "weights": self.weights(),
+            "ok": ok,
+            "canaries": canaries,
+            "message": ""
+            if ok
+            else "vLLM does not serve these weights as transformers holds them: "
+            + "; ".join(failed)
+            + ". A test or eval now would measure other weights than the ones staged",
+        }
+        self.served = result
+        return result
+
+    def served_check(self, text: Text) -> dict[str, Any] | None:
+        """Push what changed and check it on the canary (``check`` reports this)."""
+        self._prepare(text)
+        self.sync()
+        if self.settings.check_pushes and (
+            self.served is None or self.served.get("weights") != self.weights()
+        ):
+            self.verify(text)
+        return self.served
+
+    def require_served(self) -> None:
+        """Refuse to generate for a test or eval on weights vLLM is not known to serve."""
+        hit = sorted(n for n in self.dropped if n in self.held.tensors())
+        if hit:
+            raise WspxError(
+                f"vLLM's reload dropped the edit to {', '.join(hit[:4])}: it serves the parent's "
+                "weights there. Discard the edit, or use engine = 'hf' to test it"
+            )
+        s = self.served
+        if s is None or not self.held.tensors() or not self.settings.check_pushes:
+            return
+        if s.get("weights") != self.weights():
+            raise WspxError(
+                f"vLLM's weights ({self.weights()}) were never checked against transformers "
+                f"(last check at {s.get('weights')}); this is a bug in wspx, please report it"
+            )
+        if not s.get("ok", True):
+            raise WspxError(str(s.get("message")))
+
+    # ------------------------------------------------------------------ room for probes
+
+    def can_sleep(self) -> bool:
+        return self.settings.sleep_for_probes != "never"
+
+    @contextlib.contextmanager
+    def asleep(self) -> Iterator[None]:
+        """vLLM's GPU memory given back while the block runs (its weights, edits included,
+        wait in host memory)."""
+        if not self.can_sleep():
+            yield
+            return
+        _post(self.http, "/sleep", {"level": 1})
+        release_gpu()
+        try:
+            yield
+        finally:
+            release_gpu()
+            _post(self.http, "/wake", {})
+
+    def probe_room(self) -> contextlib.AbstractContextManager[None]:
+        return (
+            self.asleep()
+            if self.settings.sleep_for_probes == "always"
+            else contextlib.nullcontext()
+        )
+
+    def _prepare(self, text: Text) -> None:
+        """Before the first push: both engines' base canary, while vLLM holds the base."""
+        if (
+            self.settings.check_pushes
+            and self._served_ref is None
+            and not self.held.tensors()
+            and not self.stale
+        ):
+            self._reference(text)
 
     # ------------------------------------------------------------------ generation
 
@@ -904,7 +1131,14 @@ class VLLMEngine(Engine):
         watch: Sequence[int] = (),
         progress: Callable[[int, int], None] | None = None,
     ) -> tuple[list[dict[str, Any]], float]:
-        """Send requests to the worker; rows in request order, and the wall time."""
+        """Send requests to the worker; rows in request order, and the wall time. Each request
+        samples with a seed of its own, from ``seed`` and the request itself, so an item draws
+        the same sample whatever else is in the batch and wherever it sits in it."""
+        if temperature > 0:
+            requests = [
+                r if "seed" in r else {**r, "seed": item_seed(seed, _request_key(r))}
+                for r in requests
+            ]
         body = {
             "requests": requests,
             "max_tokens": max_tokens,
@@ -994,13 +1228,17 @@ class VLLMEngine(Engine):
         return out
 
     def ensure(self, text: Text) -> None:
-        """vLLM holds the live weights; after a push, both engines are compared again."""
+        """vLLM holds the live weights. Every push is checked on the canary (vLLM must move
+        as transformers did), and generating on weights that failed it is refused."""
+        self._prepare(text)
         pushed = self.sync()
-        again = pushed is not None and self.settings.check_pushes
-        if (again or self.agreement is None) and self.settings.agreement_prompts:
+        if self.agreement is None and self.settings.agreement_prompts:
             self.check_agreement(
                 text, agreement_prompts(text, self.ir, self.settings.agreement_prompts)
             )
+        if pushed is not None and self.settings.check_pushes:
+            self.verify(text)
+        self.require_served()
 
     def _rows(
         self,
@@ -1103,6 +1341,8 @@ class VLLMEngine(Engine):
             "quantization": self.info.get("quantization"),
             "weights": self.weights(),
             "agreement": self.agreement,
+            "served": self.served,
+            "batch_invariant": bool(self.info.get("batch_invariant")),
         }
 
     def label(self) -> str:
@@ -1124,6 +1364,10 @@ class VLLMEngine(Engine):
             line += f"; agrees with transformers on {a['exact']}/{a['prompts']} greedy answers"
             if a.get("kl_first") is not None:
                 line += f", first-token KL {a['kl_first']:.2g}"
+            line += f" (at {a.get('weights')})"
+        s = self.served
+        if s and s.get("weights") == self.weights() and self.held.tensors():
+            line += "; last push checked: " + ("served" if s.get("ok") else "NOT served")
         if self.plan is not None:
             line += "\n  " + self.plan.describe().replace("\n", "\n  ")
         return line
@@ -1150,6 +1394,30 @@ def _wait_for_gpu_memory(plan: Plan | None, timeout: float = 120.0) -> None:
         if free >= want:
             return
         time.sleep(1.0)
+
+
+@contextlib.contextmanager
+def _io(text: Text, label: str) -> Iterator[None]:
+    """The open model's trace names what these exchanges were for."""
+    io_ = getattr(text, "io", None)
+    if io_ is None:
+        yield
+        return
+    with io_.using(label):
+        yield
+
+
+def _mean_kl(p_rows: Sequence[Sequence[float]], q_rows: Sequence[Sequence[float]]) -> float:
+    kls = [_kl(p, q) for p, q in zip(p_rows, q_rows, strict=True)]
+    finite = [k for k in kls if math.isfinite(k)]
+    return sum(finite) / len(finite) if finite else math.inf
+
+
+def _request_key(request: dict[str, Any]) -> str:
+    """What a request is (its prompt and media), for its seed."""
+    h = hashlib.sha256()
+    h.update(json.dumps(request, sort_keys=True, default=str).encode())
+    return h.hexdigest()
 
 
 def _kl(p_log: Sequence[float], q_log: Sequence[float]) -> float:

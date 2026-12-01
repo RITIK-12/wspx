@@ -48,10 +48,11 @@ class Diagnostic(BaseModel):
         return self.severity is Severity.ERROR
 
     def render(self) -> str:
+        # a note carries no code in text: repeated notes (a norm change on every edit) must not
+        # read as the same diagnostic again to the loop and stuck detectors
+        label = "note" if self.severity == Severity.INFO else self.code
         head = (
-            f"{self.code} {self.target}: {self.message}"
-            if self.target
-            else (f"{self.code} {self.message}")
+            f"{label} {self.target}: {self.message}" if self.target else f"{label} {self.message}"
         )
         lines = [head]
         lines.extend(f"     {d}" for d in self.detail)
@@ -96,6 +97,13 @@ class Report(BaseModel):
                 head += f" · perplexity {stats['ppl_base']:.2f} → {stats['ppl_new']:.2f}"
             if "canary_image_kl" in stats:
                 head += f" · image canary KL {_small(stats['canary_image_kl'])}"
+            served = stats.get("served")
+            if isinstance(served, dict) and served.get("canaries"):
+                parts = [
+                    f"{kind} {_small(row['served_kl'])} (transformers {_small(row['staged_kl'])})"
+                    for kind, row in served["canaries"].items()
+                ]
+                head += " · served KL vs base " + ", ".join(parts)
         if not self.diagnostics:
             return head
         return head + "\n" + "\n".join(d.render() for d in self.diagnostics)
@@ -115,6 +123,7 @@ class Code(StrEnum):
     DTYPE_OVERFLOW = "E108"
     QUANTIZED_NEEDS_ADAPTER = "E109"
     QUANT_LOST = "E110"
+    NOT_SERVED = "E111"
     # static warnings
     TIED_WEIGHT = "W101"
     READER_NOT_WRITER = "W102"

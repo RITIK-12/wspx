@@ -304,6 +304,17 @@ def numeric_check(ir: ModelIR, tree: WorkingTree, plan: EditPlan, cfg: CheckSect
                     ],
                 )
             )
+        elif rel > 0 and math.isfinite(rel):
+            # a number, not a warning: what an edit does is measured on the canary (W301);
+            # seen live, a warning at a 5% norm change steered agents to one-knob edits
+            add(
+                diag(
+                    Code.REL_NORM,
+                    f"relative norm change {rel:.3g}",
+                    target=target,
+                    severity=Severity.INFO,
+                )
+            )
         if old.dim() == 2 and old.numel() <= SPECTRUM_MAX_NUMEL and rel > 1e-3:
             s_old, s_new = _top_singular(old.float()), _top_singular(new.float())
             shift = abs(s_new - s_old) / s_old if s_old > 0 else 0.0
@@ -436,6 +447,9 @@ class SmokeMetrics:
     degenerate: list[str] = field(default_factory=list)
     image_kl: float | None = None
     """Mean per-token KL(base ‖ edited) on the image canary (vision-language models)."""
+    served: dict[str, Any] | None = None
+    """The serving engine's own canary after the push (vLLM): how far it moved from the
+    base next to transformers, and whether it serves the staged weights (``ok``)."""
 
 
 def token_kl(
@@ -518,6 +532,26 @@ def smoke_report(metrics: SmokeMetrics, cfg: CheckSection) -> Report:
                     f"canary perplexity {metrics.ppl_base:.2f} → {metrics.ppl_new:.2f} "
                     f"(+{rise:.0%})",
                     fixes=[Fix(title="lower the strength")],
+                )
+            )
+    served = metrics.served
+    if served is not None:
+        report.stats["served"] = served
+        if not served.get("ok", True):
+            add(
+                diag(
+                    Code.NOT_SERVED,
+                    str(served.get("message") or "the serving engine does not serve these weights"),
+                    detail=[
+                        f"{kind}: transformers moved KL {row['staged_kl']:.3g}, vLLM "
+                        f"{row['served_kl']:.3g}, engines apart {row['gap']:.3g} "
+                        f"({row['base_gap']:.2g} on the base)"
+                        for kind, row in (served.get("canaries") or {}).items()
+                    ],
+                    fixes=[
+                        Fix(title="discard the edit (vcs discard) and edit another tensor"),
+                        Fix(title="test it on transformers: engine = 'hf'"),
+                    ],
                 )
             )
     for reason in metrics.degenerate:

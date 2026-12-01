@@ -1,0 +1,182 @@
+"""What is tested is what vLLM serves.
+
+Seen live on Inkling-2-Mini: four full evals were identical to their parent's on 400 of 400
+items, because vLLM's reload dropped the edits (the vision tower's layer scale, and the
+attention's q/r norm scales), while ``check`` measured transformers and reported the change.
+Every push is now checked on the canary on vLLM itself, and a test or eval refuses weights
+vLLM is not known to serve. A fake worker stands in for vLLM (no GPU here).
+"""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+pytest.importorskip("transformers")
+
+from tests.lab.test_engines import PROMPTS, FakeTransport, vllm_lab
+from wspx.errors import WspxError
+from wspx.lab import analysis
+from wspx.lab.engines import item_seed
+
+
+class DroppingTransport(FakeTransport):
+    """vLLM that takes every pushed tensor but those whose names match ``drop``."""
+
+    def __init__(self, worker: Any, drop: str) -> None:
+        super().__init__(worker)
+        self.drop = drop
+
+    def send(
+        self, http: Any, chunks: Iterable[dict[str, torch.Tensor]], *a: Any, **k: Any
+    ) -> tuple[int, int]:
+        kept = ({n: t for n, t in c.items() if self.drop not in n} for c in chunks)
+        return super().send(http, kept, *a, **k)
+
+
+def test_an_edit_vllm_takes_passes_the_canary_on_vllm_itself(tmp_path: Path) -> None:
+    lab, _worker, _transport = vllm_lab(tmp_path, agreement_prompts=2)
+    lab.edit.scale("lm_head.weight", factor=8.0)  # sharpens every answer: a clear canary shift
+    lab.generate(PROMPTS, max_tokens=2)
+    served = lab.engine.served  # type: ignore[attr-defined]
+    assert served is not None
+    assert served["ok"], served
+    assert served["weights"] == lab.engine.weights() != "base"  # type: ignore[attr-defined]
+    row = served["canaries"]["text"]
+    assert row["staged_kl"] > 0.002
+    assert row["served_kl"] >= 0.25 * row["staged_kl"]
+    run = lab.test("canary").data["runs"][0]
+    assert run["engine"]["served"]["weights"] == run["engine"]["weights"]  # never stale
+
+
+def test_an_edit_vllm_drops_is_refused_and_check_says_so(tmp_path: Path) -> None:
+    lab, worker, _ = vllm_lab(tmp_path, agreement_prompts=2)
+    lab.engine.transport = DroppingTransport(worker, "lm_head")  # type: ignore[attr-defined]
+    lab.edit.scale("lm_head.weight", factor=8.0)
+    report = lab.check()
+    assert any(d.code == "E111" for d in report.diagnostics), report.summary()
+    assert "vLLM does not serve these weights" in report.summary()
+    with pytest.raises(WspxError, match="does not serve these weights"):
+        lab.generate(PROMPTS, max_tokens=2)
+    with pytest.raises(WspxError, match="does not serve these weights"):
+        lab.complete(PROMPTS, max_tokens=2)  # what a run script's eval calls
+    lab.discard()  # back at the base, which vLLM holds: served again
+    lab.generate(PROMPTS, max_tokens=2)
+
+
+def test_a_module_the_reload_dropped_fails_the_push(tmp_path: Path) -> None:
+    """The worker reports modules sent tensors that loaded none (the extension's check)."""
+    lab, _worker, transport = vllm_lab(tmp_path, agreement_prompts=0)
+    name = next(n for n, _ in lab.model.named_parameters() if ".layers.1.mlp.down" in n)
+    transport.finished = {"update": {"dropped": [f"model.layers.1.mlp.down (Linear): {name}"]}}  # type: ignore[attr-defined]
+    lab.edit.scale("L1.mlp.down", factor=2.0)
+    with pytest.raises(WspxError, match="did not take the edit"):
+        lab.generate(PROMPTS, max_tokens=2)
+    transport.finished = {}  # type: ignore[attr-defined]
+    lab.discard()
+    lab.generate(PROMPTS, max_tokens=2)  # the parent is what it holds there: fine
+
+
+def test_each_item_samples_with_its_own_seed_whatever_its_batch(tmp_path: Path) -> None:
+    assert item_seed(0, [1, 2, 3]) == item_seed(0, [1, 2, 3])
+    assert item_seed(0, [1, 2, 3]) != item_seed(0, [1, 2, 4]) != item_seed(1, [1, 2, 4])
+    lab, worker, _ = vllm_lab(tmp_path, agreement_prompts=0)
+    lab.engine.complete(lab.text, [PROMPTS[0]], max_tokens=2, temperature=1.0, seed=7)  # type: ignore[attr-defined]
+    lab.engine.complete(lab.text, [PROMPTS[1], PROMPTS[0]], max_tokens=2, temperature=1.0, seed=7)  # type: ignore[attr-defined]
+    alone, together = worker.requests[-2]["requests"], worker.requests[-1]["requests"]
+    assert alone[0]["seed"] == together[1]["seed"]  # the same item, anywhere in any batch
+    assert together[0]["seed"] != together[1]["seed"]
+    greedy = lab.engine.complete(lab.text, [PROMPTS[0]], max_tokens=2, temperature=0.0)  # type: ignore[attr-defined]
+    assert greedy
+    assert "seed" not in worker.requests[-1]["requests"][0]
+
+
+def test_transformers_samples_an_item_the_same_in_any_batch(tmp_path: Path) -> None:
+    from tests.lab.test_session import tiny_llama
+    from wspx.lab.text import Text
+
+    model = tiny_llama()
+    text = Text()
+    a, b = [1, 9, 2, 11], [1, 9, 2, 12]  # one length: no padding between the batches
+    alone = analysis.generate_scored(model, text, [a], max_tokens=8, temperature=1.0, seed=3)
+    paired = analysis.generate_scored(model, text, [b, a], max_tokens=8, temperature=1.0, seed=3)
+    assert alone[0][0] == paired[1][0]
+
+
+def test_the_extension_gives_every_loader_a_param_argument() -> None:
+    """vLLM's reload hands a buffered tensor back as ``param``; ``lambda p, w`` wrote into
+    the placeholder it was given first (Inkling2Attention's q_scale and r_scale)."""
+    from wspx.lab.engines import vllm_ext
+
+    class Attn(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_scale = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+            self.q_scale.weight_loader = lambda p, w: p.data.copy_(w)  # type: ignore[attr-defined]
+
+    m = Attn()
+    named = vllm_ext._name_loaders(m)
+    assert named == ["q_scale"]
+    loader = m.q_scale.weight_loader  # type: ignore[attr-defined]
+    assert next(iter(inspect.signature(loader).parameters)) == "param"
+    bound = inspect.signature(loader).bind(torch.empty(4, device="meta"), torch.ones(4))
+    bound.arguments["param"] = m.q_scale  # what the reload does
+    loader(*bound.args, **bound.kwargs)
+    assert torch.equal(m.q_scale.data, torch.ones(4))
+    assert vllm_ext._name_loaders(m) == []  # once only
+
+
+def test_the_extension_keeps_plain_modules_loaded_past_their_loaders_out_of_the_reload() -> None:
+    """The Inkling2 vision tower copies its weights in itself (default_weight_loader on
+    params[name]): during a reload that wrote into placeholders, and the old weights came
+    back. Plain modules like it are kept out of the reload, so the copies land."""
+    from wspx.lab.engines import vllm_ext
+
+    model = torch.nn.ModuleDict(
+        {
+            "visual": torch.nn.Linear(2, 2),
+            "lm": torch.nn.Linear(2, 2),
+            "quant": torch.nn.Linear(2, 2),
+        }
+    )
+    model["quant"].quant_method = object()  # type: ignore[assignment]
+    vllm_ext.SOURCES.clear()
+    vllm_ext.SOURCES.update({"lm.weight": {"lm.weight"}, "lm.bias": {"lm.bias"}})
+    vllm_ext.KEPT_OUT.clear()
+    vllm_ext.UNRELOADABLE.clear()
+    try:
+        vllm_ext._keep_out_direct(model)
+        assert getattr(model["visual"], "_skip_layerwise_reload", False)
+        assert not getattr(model["lm"], "_skip_layerwise_reload", False)
+        assert "quant" in vllm_ext.UNRELOADABLE  # reported: an update cannot reach it
+    finally:
+        vllm_ext.SOURCES.clear()
+        vllm_ext.KEPT_OUT.clear()
+        vllm_ext.UNRELOADABLE.clear()
+
+
+def test_arch_says_what_each_precision_does_on_this_engine(tmp_path: Path) -> None:
+    lab, _, _ = vllm_lab(tmp_path, agreement_prompts=0)
+    out = lab.arch()
+    assert "editing (served by vLLM 0.34.0):" in out.summary
+    assert "every precision exact" in out.summary
+    rows = out.data["editing"]
+    assert rows
+    assert rows[0]["merged"] == "exact"
+
+
+def test_vcs_diff_shows_behaviour_on_a_vllm_lab(tmp_path: Path) -> None:
+    lab, _, _ = vllm_lab(tmp_path, agreement_prompts=0)
+    lab.edit.scale("L1.mlp.down", factor=1.2)
+    lab.commit("scaled")
+    lab.test("canary")
+    lab.edit.scale("L1.mlp.down", factor=1.2)
+    lab.commit("scaled again")
+    lab.test("canary")
+    text = lab.diff("HEAD~1", "HEAD").summary
+    assert "canary" in text, text

@@ -107,7 +107,9 @@ def _prompt(req: dict[str, Any]) -> Any:
     return out
 
 
-def _sampling(engine: Any, body: dict[str, Any]) -> Any:
+def _sampling(engine: Any, body: dict[str, Any], seed: int | None = None) -> Any:
+    """One request's sampling settings. ``seed``: the request's own (the lab derives it from
+    the call's seed and the request itself, so an item samples the same in any batch)."""
     from vllm import SamplingParams
 
     # the checkpoint's generation config (repetition penalty and the like), as transformers
@@ -121,7 +123,7 @@ def _sampling(engine: Any, body: dict[str, Any]) -> Any:
         "temperature": temperature,
         "top_p": float(body.get("top_p", 1.0)) if temperature > 0 else 1.0,
         "top_k": 0,
-        "seed": int(body.get("seed", 0)),
+        "seed": int(body.get("seed", 0) if seed is None else seed),
         "skip_special_tokens": False,
     }
     if body.get("watch"):
@@ -143,6 +145,15 @@ def _row(i: int, out: Any, watch: list[int]) -> dict[str, Any]:
         "prompt_tokens": len(out.prompt_token_ids or []),
         "spec": dict(vars(spec)) if spec is not None and hasattr(spec, "__dict__") else None,
     }
+
+
+async def _rpc(engine: Any, method: str, empty: Any) -> Any:
+    """The extension's answer from the model process (rank 0), or ``empty``."""
+    try:
+        out = await engine.collective_rpc(method)
+    except Exception:
+        return empty
+    return out[0] if out else empty
 
 
 async def _patched(engine: Any) -> list[str]:
@@ -216,6 +227,8 @@ def build_app(engine_argv: list[str], token: str) -> Any:
             "reload_mode": os.environ.get("VLLM_RELOAD_MODE", "auto"),
             "extension": e.vllm_config.parallel_config.worker_extension_cls,
             "patched": await _patched(e),
+            "load_report": await _rpc(e, "wspx_load_report", {}),
+            "batch_invariant": os.environ.get("VLLM_BATCH_INVARIANT", "0") == "1",
         }
 
     @app.post("/generate")
@@ -223,11 +236,12 @@ def build_app(engine_argv: list[str], token: str) -> Any:
         e = engine()
         body = await request.json()
         watch = [int(t) for t in body.get("watch", [])]
-        params = _sampling(e, body)
+        shared = _sampling(e, body)
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
         async def one(i: int, req: dict[str, Any]) -> None:
             final = None
+            params = shared if "seed" not in req else _sampling(e, body, int(req["seed"]))
             try:
                 async for out in e.generate(_prompt(req), params, request_id=uuid.uuid4().hex):
                     final = out
@@ -267,16 +281,43 @@ def build_app(engine_argv: list[str], token: str) -> Any:
             await e.update_weights(WeightTransferUpdateRequest(update_info=body["update_info"]))
         elif phase == "finish":
             await e.finish_weight_update(body.get("version"))
+            last = await _rpc(e, "wspx_last_update", {})
             # cached KV blocks (and encoded images) were computed with the old weights; a
             # prompt sharing a prefix with an earlier one must not reuse them
+            resets: dict[str, str] = {}
             for reset in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache"):
                 fn = getattr(e, reset, None)
-                if fn is not None:
-                    with contextlib.suppress(Exception):  # a cache this build lacks
-                        await fn()
+                if fn is None:
+                    resets[reset] = "absent"
+                    continue
+                try:
+                    await fn()
+                    resets[reset] = "ok"
+                except Exception as exc:
+                    resets[reset] = f"failed: {type(exc).__name__}: {exc}"[:300]
+            return {"ok": True, "update": last, "resets": resets}
         else:
             raise HTTPException(404, f"no weight phase {phase!r}")
         return {"ok": True}
+
+    @app.post("/sleep")
+    async def sleep(request: Request) -> dict[str, Any]:
+        """Give the GPU back for a while: weights to host memory, the KV cache freed."""
+        e = engine()
+        body = await request.json() if await request.body() else {}
+        await e.sleep(level=int(body.get("level", 1)))
+        return {"ok": True, "sleeping": True}
+
+    @app.post("/wake")
+    async def wake() -> dict[str, Any]:
+        e = engine()
+        await e.wake_up()
+        for reset in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache"):
+            fn = getattr(e, reset, None)
+            if fn is not None:
+                with contextlib.suppress(Exception):
+                    await fn()
+        return {"ok": True, "sleeping": False}
 
     @app.get("/weights/incomplete")
     async def incomplete() -> dict[str, Any]:
