@@ -427,3 +427,19 @@ tr.failed td { color: var(--danger); }
   .gitdiff-files { border-right: 0; border-bottom: 1px solid var(--line); max-height: 180px; }
 }
 .thumb.file .thumb-note { font-family: var(--mono, ui-monospace, monospace); text-transform: uppercase; }
+
+/* sessions grouped by experiment or project */
+.session-group { margin-bottom: 10px; }
+.group-title { text-transform: uppercase; letter-spacing: 0.04em; margin: 6px 0 2px; }
+.session-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.session-actions button { padding: 1px 6px; }
+
+/* evals: one table per suite, newest run first */
+.suite-block { margin: 14px 0; }
+.suite-block h3 { margin: 0 0 6px; }
+.cell-row { cursor: pointer; }
+.cell-row:hover { background: var(--sunk); }
+.run-form { flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 10px; }
+.run-form input[type="number"] { width: 4.5em; }
+.run-out { width: 100%; white-space: pre-wrap; background: var(--sunk); padding: 8px; border-radius: 6px; }
+.full-records { border-left: 2px solid var(--line); padding-left: 8px; margin-top: 6px; }

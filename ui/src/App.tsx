@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, ApiError, hasToken, initialSession, post, setToken, type Session } from "./api";
+import { api, ApiError, hasToken, initialSession, patch, post, setToken, type Session } from "./api";
 import { SessionView } from "./views/SessionView";
 import { ArchitectureView } from "./views/ArchitectureView";
 import { CommitsView } from "./views/CommitsView";
@@ -17,6 +17,7 @@ export function App() {
   const [tab, setTab] = useState<Tab>("Session");
   const [error, setError] = useState<string>("");
   const [halted, setHalted] = useState(false);
+  const [spend, setSpend] = useState<Record<string, number>>({});
 
   const refresh = useCallback(async () => {
     try {
@@ -24,6 +25,13 @@ export function App() {
       setSessions(data.sessions);
       const health = await api<{ halted: boolean }>("/healthz");
       setHalted(health.halted);
+      api<{ groups: { session: string; ch: number | null }[] }>("/api/usage")
+        .then((u) => {
+          const by: Record<string, number> = {};
+          for (const g of u.groups ?? []) by[g.session] = (by[g.session] ?? 0) + (g.ch ?? 0);
+          setSpend(by);
+        })
+        .catch(() => undefined); // no gateway: no spend shown
       setCurrent((c) => c ?? data.sessions[0]?.id);
       setError("");
     } catch (e) {
@@ -69,20 +77,42 @@ export function App() {
           <NewSession onCreated={(id) => (setCurrent(id), refresh())} />
           <h3>Sessions</h3>
           {sessions.length === 0 && <p className="muted">No sessions yet.</p>}
-          <ul className="sessions">
-            {sessions.map((s) => (
-              <li key={s.id} className={s.id === current ? "active" : ""} onClick={() => setCurrent(s.id)}>
-                <div className="row">
-                  <code>{s.id}</code>
-                  <span className={`dot ${s.tier}`} title={`lab ${s.tier}`} />
-                </div>
-                <div className="muted small">{s.model}</div>
-                <div className="small">
-                  <span className={`status ${s.status}`}>{s.status}</span> {s.driver ?? "interactive"}
-                </div>
-              </li>
-            ))}
-          </ul>
+          {groupSessions(sessions).map(([group, rows]) => (
+            <div key={group} className="session-group">
+              <div className="group-title small muted">{group}</div>
+              <ul className="sessions">
+                {rows.map((s) => (
+                  <li key={s.id} className={s.id === current ? "active" : ""} onClick={() => setCurrent(s.id)}>
+                    <div className="row">
+                      <strong>{s.name || s.id}</strong>
+                      <span className={`dot ${s.tier}`} title={`lab ${s.tier}`} />
+                    </div>
+                    {s.name && <code className="muted small">{s.id}</code>}
+                    <div className="small">
+                      <span className={`status ${s.status}`}>{s.status}</span> {s.driver ?? "interactive"}
+                    </div>
+                    <div className="muted small">
+                      {hours(s)} GPU h{spend[s.id] != null ? ` · $${spend[s.id].toFixed(2)}` : ""}
+                      {best(s) ? ` · best ${best(s)}` : ""}
+                      {s.parent ? ` · from ${s.parent}` : ""}
+                    </div>
+                    {(s.tags ?? []).length > 0 && (
+                      <div className="small">
+                        {(s.tags ?? []).map((t) => (
+                          <span key={t} className="badge">
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {s.id === current && (
+                      <SessionActions session={s} onChange={refresh} onFork={(id) => (setCurrent(id), refresh())} />
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
         </aside>
         <main className="main">
           {error && <div className="error">{error}</div>}
@@ -109,6 +139,92 @@ export function App() {
           )}
         </main>
       </div>
+    </div>
+  );
+}
+
+/** Sessions by experiment, else by project, newest first. */
+function groupSessions(sessions: Session[]): [string, Session[]][] {
+  const groups = new Map<string, Session[]>();
+  for (const s of sessions) {
+    const key = s.experiment || s.project || "no project";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(s);
+  }
+  for (const rows of groups.values()) rows.sort((a, b) => b.created - a.created);
+  return [...groups.entries()].sort((a, b) => (b[1][0]?.created ?? 0) - (a[1][0]?.created ?? 0));
+}
+
+function hours(s: Session): string {
+  const live = s.lab_since ? Date.now() / 1000 - s.lab_since : 0;
+  return (((s.lab_seconds ?? 0) + live) / 3600).toFixed(2);
+}
+
+function best(s: Session): string {
+  const scores = Object.entries(s.extra?.scores ?? {});
+  if (!scores.length) return "";
+  const [suite, row] = scores.sort((a, b) => b[1].best - a[1].best)[0];
+  return `${suite} ${(100 * row.best).toFixed(1)}%`;
+}
+
+/** Rename, continue (more time, the same timeline) and fork (a child at a commit). */
+function SessionActions({
+  session,
+  onChange,
+  onFork,
+}: {
+  session: Session;
+  onChange: () => void;
+  onFork: (id: string) => void;
+}) {
+  const [err, setErr] = useState("");
+  const act = async (fn: () => Promise<unknown>) => {
+    setErr("");
+    try {
+      await fn();
+      onChange();
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+  return (
+    <div className="session-actions" onClick={(e) => e.stopPropagation()}>
+      <button
+        className="ghost small"
+        onClick={() => {
+          const name = prompt("Name", session.name ?? "");
+          if (name == null) return;
+          const experiment = prompt("Experiment", session.experiment ?? "") ?? session.experiment ?? "";
+          act(() => patch(`/api/sessions/${session.id}`, { name, experiment }));
+        }}
+      >
+        rename
+      </button>
+      <button
+        className="ghost small"
+        onClick={() => {
+          const h = prompt("Continue for how many hours?", "2");
+          if (h == null) return;
+          const from = prompt("From commit (empty: HEAD)", "") || undefined;
+          act(() => post(`/api/sessions/${session.id}/continue`, { hours: Number(h) || undefined, from }));
+        }}
+      >
+        continue
+      </button>
+      <button
+        className="ghost small"
+        onClick={() => {
+          const from = prompt("Fork at commit", "HEAD");
+          if (from == null) return;
+          act(async () => {
+            const out = await post<{ session: Session }>(`/api/sessions/${session.id}/fork`, { from });
+            onFork(out.session.id);
+          });
+        }}
+      >
+        fork
+      </button>
+      {err && <div className="error small">{err}</div>}
     </div>
   );
 }

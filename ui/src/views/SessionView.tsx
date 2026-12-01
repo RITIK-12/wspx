@@ -146,6 +146,17 @@ type Item =
 function conversation(events: TimelineEvent[], session: Session): Item[] {
   const items: Item[] = [];
   const pending = new Map<string, ToolUse>();
+  // A CLI driver's tool calls reach wspx over MCP with ids of wspx's own: the control plane
+  // ties each to the turn that made it (the turn names the call id, or the call the driver's
+  // own id), so a call that arrived before its turn is not shown twice.
+  const claimed = new Set<string>();
+  const byCall = new Map<string, any>();
+  const byUse = new Map<string, any>();
+  for (const e of events) {
+    if (e.kind !== "tool_call") continue;
+    byCall.set(e.payload.call_id, e.payload);
+    if (e.payload.use_id) byUse.set(e.payload.use_id, e.payload);
+  }
   let asked = false;
   const ask = (ts?: number) => {
     if (asked || !session.task) return;
@@ -174,14 +185,21 @@ function conversation(events: TimelineEvent[], session: Session): Item[] {
       case "turn": {
         const tools = (p.tool_calls ?? []).map((c: any) => {
           const use: ToolUse = { id: c.id, name: c.name, args: c.args };
-          pending.set(c.id, use);
+          const done = (c.call_id && byCall.get(c.call_id)) || byUse.get(c.id);
+          if (done) {
+            use.result = done;
+            claimed.add(done.call_id);
+          } else {
+            pending.set(c.id, use);
+          }
           return use;
         });
         if (p.text || p.reasoning || tools.length) items.push({ key, type: "leader", turn: p, tools, ts: e.ts });
         break;
       }
       case "tool_call": {
-        const use = pending.get(p.call_id);
+        if (claimed.has(p.call_id)) break; // shown with the turn that made it
+        const use = pending.get(p.call_id) ?? (p.use_id ? pending.get(p.use_id) : undefined);
         if (use) {
           use.result = p;
           pending.delete(p.call_id);
@@ -213,7 +231,22 @@ function conversation(events: TimelineEvent[], session: Session): Item[] {
         items.push({ key, type: "system", text: `Error: ${p.error ?? JSON.stringify(p)}`, ts: e.ts, tone: "danger" });
         break;
       case "hook":
-        break; // an external client's own hook echo: its tool calls are shown already
+        break; // a local agent's raw hook: its turns and calls are shown already
+      case "eval":
+        if (p.posted)
+          items.push({ key, type: "system", text: `Results posted for ${p.suite}: ${p.posted.passed}/${p.posted.n}`, ts: e.ts });
+        break;
+      case "export":
+        items.push({
+          key,
+          type: "system",
+          text: `Export ${p.name ?? ""} ${p.status}${p.kind ? ` (${p.kind})` : ""}${p.error ? `: ${p.error}` : ""}${
+            p.hf ? ` · pushed to ${p.hf.repo}` : ""
+          }`,
+          ts: e.ts,
+          tone: p.status === "failed" ? "danger" : undefined,
+        });
+        break;
       case "end":
         break;
       default:

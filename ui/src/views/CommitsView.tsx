@@ -111,10 +111,25 @@ export function CommitsView({ session }: { session: Session }) {
   const [picked, setPicked] = useState<string[]>([]);
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const [all, setAll] = useState(false);
+  const [evals, setEvals] = useState<Record<string, { suite: string; rate: number | null; delta?: number }[]>>({});
 
   useEffect(() => {
-    api(`/api/sessions/${session.id}/commits`).then(setData).catch((e) => setData({ error: String(e) }));
+    // each commit's evals, by the weights it ran on (the Evals tab has the detail)
+    api(`/api/sessions/${session.id}/runs`)
+      .then((d: any) => {
+        const by: Record<string, { suite: string; rate: number | null; delta?: number }[]> = {};
+        for (const r of d.runs ?? []) (by[r.tree] ??= []).push({ suite: r.suite, rate: r.pass_rate, delta: r.vs_parent?.delta });
+        setEvals(by);
+      })
+      .catch(() => setEvals({}));
   }, [session.id]);
+
+  useEffect(() => {
+    api(`/api/sessions/${session.id}/commits${all ? "?all=true" : ""}`)
+      .then(setData)
+      .catch((e) => setData({ error: String(e) }));
+  }, [session.id, all]);
 
   if (!data) return <p className="muted">Loading…</p>;
   if (data.error) return <div className="error">{data.error}</div>;
@@ -146,6 +161,10 @@ export function CommitsView({ session }: { session: Session }) {
         <span className="muted">
           on <strong>{data.branch ?? "(detached)"}</strong> · select two commits to compare
         </span>
+        <label className="small">
+          <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> every branch (
+          {data.all_branches ?? "?"})
+        </label>
         <span className="spacer" />
         <button disabled={picked.length !== 2 || busy} onClick={compare} aria-busy={busy}>
           {busy ? "Comparing…" : `Compare ${ordered.join(" → ")}`}
@@ -165,6 +184,13 @@ export function CommitsView({ session }: { session: Session }) {
             {c.status !== "ok" && <span className="badge danger">{c.status}</span>}
             {c.forced && <span className="badge warn">forced</span>}
             <span className="message">{c.message.split("\n")[0]}</span>
+            {c.session && c.session !== session.id && <span className="badge">{c.session}</span>}
+            {(evals[c.tree] ?? []).map((e, i) => (
+              <span key={`${e.suite}-${i}`} className="badge" title="eval on these weights (Evals tab)">
+                {e.suite} {e.rate == null ? "–" : `${(100 * e.rate).toFixed(0)}%`}
+                {e.delta != null ? ` (${e.delta >= 0 ? "+" : ""}${(100 * e.delta).toFixed(1)})` : ""}
+              </span>
+            ))}
             <span className="muted small">
               {c.patches.map((p: any) => p.op).join(", ") || (c.merge ? "merge" : "")} · {c.tensors} tensor(s) ·{" "}
               {new Date(c.time * 1000).toLocaleString()}

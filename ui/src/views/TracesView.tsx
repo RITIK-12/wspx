@@ -259,8 +259,12 @@ function money(c: number): string {
 
 // --------------------------------------------------------------------------- leader
 
+/** The gateway's provider for a driver kind: a CLI driver's spend is the provider's. */
+const PROVIDER_OF: Record<string, string> = { "claude-code": "anthropic", codex: "openai", "gemini-cli": "google" };
+
 function leaderTree(record: any, handles: Record<string, any>): Span {
-  const events: any[] = record.events.filter((e: any) => e.kind !== "model_io");
+  // a local agent's raw hooks are translated into turns and messages; the raw echo stays out
+  const events: any[] = record.events.filter((e: any) => e.kind !== "model_io" && e.kind !== "hook");
   const io = new Map<string, any>(
     record.events.filter((e: any) => e.kind === "model_io").map((e: any) => [e.payload.call_id, e.payload]),
   );
@@ -306,7 +310,7 @@ function leaderTree(record: any, handles: Record<string, any>): Span {
         start: e.ts - (p.latency ?? 0),
         end: e.ts,
         tokens: { in: (usage.input ?? 0) + (usage.cache_read ?? 0) + (usage.cache_write ?? 0), out: usage.output ?? 0 },
-        cost: costOf(prices.get(`${p.provider}:${p.model}`), usage),
+        cost: costOf(prices.get(`${PROVIDER_OF[p.provider] ?? p.provider}:${p.model}`), usage),
         children: [],
         detail: () => <TurnDetail p={p} />,
       };
@@ -536,7 +540,7 @@ function openModelTree(record: any, forward: boolean): Span {
       id: `e${e.id}`,
       kind: "model",
       title: `${p.tool}${p.turn != null ? ` · turn ${p.turn}` : ""}`,
-      subtitle: `· ${gen} generation(s), ${records.length - gen} forward${p.omitted ? `, ${p.omitted} not kept` : ""}`,
+      subtitle: `· ${gen} generation(s), ${records.length - gen} forward${p.omitted ? `, ${p.omitted} more kept in full` : ""}`,
       seconds: call?.payload.latency,
       tokens: { in: sum(records, "prompt_tokens"), out: sum(records, "output_tokens") },
       children: shown.map((r, i) => ({
@@ -553,13 +557,55 @@ function openModelTree(record: any, forward: boolean): Span {
       open: shown.length <= 6,
       detail: () => (
         <div className="muted small">
-          <code>{p.call_id}</code> · {records.length} exchange(s){p.omitted ? `, ${p.omitted} more not kept` : ""}
+          <code>{p.call_id}</code> · {records.length} exchange(s) shown{p.omitted ? `, ${p.omitted} more` : ""}
+          {p.kept ? <FullRecords callId={p.call_id} session={s.id} total={p.kept} /> : null}
           {call && <pre className="result">{call.payload.summary}</pre>}
         </div>
       ),
     });
   }
   return root;
+}
+
+/** Every exchange of a call in full (the trace shows a capped, shortened few), loaded when
+ *  asked for: an eval's hundreds of long generations stay out of the page until then. */
+function FullRecords({ callId, session, total }: { callId: string; session: string; total: number }) {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [error, setError] = useState("");
+  const [at, setAt] = useState(0);
+  if (rows === null)
+    return (
+      <div>
+        <button
+          className="ghost small"
+          onClick={() =>
+            api<{ records: any[] }>(`/api/calls/${callId}/model_io`)
+              .then((r) => setRows(r.records))
+              .catch((e) => setError(String(e)))
+          }
+        >
+          load all {total} exchange(s) in full
+        </button>
+        {error && <span className="error small"> {error}</span>}
+      </div>
+    );
+  const page = rows.slice(at, at + 20);
+  return (
+    <div className="full-records">
+      <div className="row small">
+        {at + 1}–{Math.min(at + 20, rows.length)} of {rows.length}
+        <button className="ghost small" disabled={at === 0} onClick={() => setAt(Math.max(0, at - 20))}>
+          previous
+        </button>
+        <button className="ghost small" disabled={at + 20 >= rows.length} onClick={() => setAt(at + 20)}>
+          next
+        </button>
+      </div>
+      {page.map((r, i) => (
+        <Exchange key={at + i} record={r} session={session} />
+      ))}
+    </div>
+  );
 }
 
 function Exchange({ record: r, session }: { record: any; session: string }) {

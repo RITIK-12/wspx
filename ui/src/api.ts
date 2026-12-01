@@ -71,7 +71,7 @@ export const post = <T = any>(path: string, body: unknown = {}) =>
 // Every kind the trace records; the stream names each event by its kind.
 export const EVENT_KINDS = [
   "session", "start", "turn", "tool_call", "notes", "compaction", "lab", "loop", "command", "error", "hook", "end",
-  "model_io",
+  "model_io", "eval", "export",
 ];
 
 /** "in 6,054 (6,000 cache read, 50 written) → out 90 tokens" */
@@ -110,7 +110,19 @@ export interface Session {
   fingerprint: string | null;
   load_seconds: number | null;
   created: number;
+  name?: string;
+  experiment?: string;
+  project?: string;
+  parent?: string | null;
+  tags?: string[];
+  lab_seconds?: number;
+  lab_since?: number | null;
+  branch?: string | null;
+  extra?: { scores?: Record<string, { best: number; last?: number }>; exports?: any[]; [k: string]: any };
 }
+
+export const patch = <T = any>(path: string, body: unknown = {}) =>
+  api<T>(path, { method: "PATCH", body: JSON.stringify(body) });
 
 export interface TimelineEvent {
   id: number;
