@@ -1,6 +1,7 @@
 """Gemini adapter (google-genai).
 
-Thought summaries are requested with ``include_thoughts``. Model turns are
+Thought summaries are requested with ``include_thoughts``, at the session's effort (a
+thinking level on Gemini 3, a token budget on Gemini 2.x). Model turns are
 replayed as the SDK returned them, thought signatures included, which Gemini
 needs to continue its reasoning across tool calls.
 """
@@ -125,11 +126,10 @@ class GoogleProvider:
             tools=[
                 types.Tool(function_declarations=[types.FunctionDeclaration(**t) for t in tools])
             ],
-            thinking_config=types.ThinkingConfig(include_thoughts=True),
+            thinking_config=thinking(self.model, effort),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             max_output_tokens=max_tokens,
         )
-        del effort
         started = time.perf_counter()
         response = self.client.models.generate_content(
             model=self.model, contents=self.contents(history), config=config
@@ -170,3 +170,22 @@ class GoogleProvider:
             self.model,
             time.perf_counter() - started,
         )
+
+
+LEVELS = {"minimal": "MINIMAL", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "XHIGH"}
+"""wspx's effort → Gemini 3's thinking level (``max`` is its highest, ``xhigh``)."""
+BUDGETS = {"minimal": 512, "low": 1024, "medium": 8192, "high": -1, "xhigh": 24576, "max": 24576}
+"""Gemini 2.x takes a thinking budget in tokens (-1: as much as it decides)."""
+
+
+def thinking(model: str, effort: str) -> Any:
+    """The thinking config for ``effort`` on ``model``: a level on Gemini 3 and later, a
+    token budget on Gemini 2.x."""
+    from google.genai import types
+
+    if model.lower().removeprefix("models/").startswith("gemini-2"):
+        return types.ThinkingConfig(include_thoughts=True, thinking_budget=BUDGETS.get(effort, -1))
+    level = LEVELS.get(effort, "XHIGH" if effort == "max" else "HIGH")
+    return types.ThinkingConfig(
+        include_thoughts=True, thinking_level=getattr(types.ThinkingLevel, level)
+    )

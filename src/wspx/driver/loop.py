@@ -34,6 +34,20 @@ from wspx.tools import TOOLS
 Status = Literal["done", "stopped", "paused", "refused", "halted", "error"]
 _CODE_RE = re.compile(r"\b([EW]\d{3})\b")
 
+KEEP_GOING = """You ended your turn, but the session is not over: {left} of wall-clock time are left.
+Keep working (edit, measure, learn) until less than {wrap} minutes are left, then write your
+final report. If your last idea failed, take what it taught you and try the next one."""
+WRAP_UP_S = 10 * 60
+"""With this little time left the agent is not asked to go on: its last turn was its report."""
+MAX_RESUMES = 200
+"""Times one run asks the agent to keep going, at most."""
+
+
+def hm(seconds: float) -> str:
+    """``1h 05m``."""
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+
 
 @dataclass
 class ToolReply:
@@ -84,6 +98,10 @@ class RunnerConfig:
     """``False`` for a model without image input: images become placeholders."""
     extra_tools: list[dict[str, Any]] = field(default_factory=list)
     """The project's tools and allowed remote MCP tools: name, description, JSON Schema."""
+    deadline: float | None = None
+    """Wall-clock end (epoch seconds, ``continue --hours``): a model that ends its turn
+    before it is told how long is left and to keep going. ``None``: it decides when it is
+    done."""
 
 
 @dataclass
@@ -102,6 +120,7 @@ class Runner:
         self.config = config
         self.history: list[Message] = []
         self.turns = 0
+        self.resumes = 0
         self._recent: list[tuple[str, tuple[str, ...]]] = []
         self._tools = [t for t in provider.tools() if _tool_name(t) not in config.deny]
         format_tool = getattr(provider, "format_tool", None)
@@ -152,12 +171,18 @@ class Runner:
         last = self.history[-1] if self.history else None
         if last is not None and last.role == "assistant":
             if not last.tool_calls:
-                return self._end("done", "the model finished", last.text)
-            self._finish_turn(last.tool_calls, [])
+                ended = self._finished(last.text)
+                if ended is not None:
+                    return ended
+            else:
+                self._finish_turn(last.tool_calls, [])
         return self._loop([RESTARTED])
 
     def _loop(self, pending: list[str]) -> RunResult:
         while True:
+            deadline = self.config.deadline
+            if deadline is not None and time.time() >= deadline:
+                return self._end("done", "time is up", self._last_text())
             state = self.hooks.gateway_state() or {}
             if state.get("halted"):
                 return self._end("halted", f"wspx is halted: {state['halted']}")
@@ -218,7 +243,10 @@ class Runner:
             if turn.stop == "refusal":
                 return self._end("refused", "the model declined (refusal)", turn.text)
             if not turn.tool_calls:
-                return self._end("done", "the model finished", turn.text)
+                ended = self._finished(turn.text)
+                if ended is not None:
+                    return ended
+                continue
 
             self._finish_turn(turn.tool_calls, pending)
             if (
@@ -232,6 +260,28 @@ class Runner:
                 table = self.hooks.workspace()
                 if table:
                     pending.append("Workspace:\n" + table)
+
+    def _finished(self, text: str) -> RunResult | None:
+        """The model ended its turn: the run ends, or, with time left before the deadline,
+        the model is told how much and to keep going (a new user message)."""
+        deadline = self.config.deadline
+        if deadline is None:
+            return self._end("done", "the model finished", text)
+        left = deadline - time.time()
+        if left < WRAP_UP_S:
+            reason = "time is up" if left <= 0 else "the driver wrote its report near the deadline"
+            return self._end("done", reason, text)
+        if self.resumes >= MAX_RESUMES:
+            return self._end("done", f"asked to keep going {MAX_RESUMES} times", text)
+        self.resumes += 1
+        note = KEEP_GOING.format(left=hm(left), wrap=WRAP_UP_S // 60)
+        self.history.append(Message("user", text=note))
+        self.hooks.event({"type": "notes", "turn": self.turns, "notes": [note]})
+        self._checkpoint()
+        return None
+
+    def _last_text(self) -> str:
+        return next((m.text for m in reversed(self.history) if m.role == "assistant"), "")
 
     def _finish_turn(self, calls: list[ToolCall], pending: list[str]) -> None:
         """Run a turn's tool calls, append their results and checkpoint."""

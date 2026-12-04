@@ -245,3 +245,26 @@ def test_driver_names() -> None:
             parse_driver(bad)
     with pytest.raises(WspxError, match="endpoint"):
         make_provider("openai-compatible:local", gateway="http://gw", token="t", client=object())
+
+
+def test_google_thinks_at_the_sessions_effort() -> None:
+    """Seen live: the google: driver dropped the effort, so xhigh could not be set."""
+    from wspx.driver.providers.google import thinking
+
+    level = genai_types.ThinkingLevel
+    assert thinking("gemini-3-pro", "xhigh").thinking_level == level.XHIGH
+    assert thinking("gemini-3-pro", "max").thinking_level == level.XHIGH
+    assert thinking("gemini-3-flash", "low").thinking_level == level.LOW
+    assert thinking("gemini-3-pro", "xhigh").include_thoughts
+    assert thinking("gemini-2.5-pro", "low").thinking_budget == 1024
+    assert thinking("models/gemini-2.5-flash", "high").thinking_budget == -1
+    reply = genai_types.GenerateContentResponse.model_validate(
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}
+    )
+    rec = Recorder([reply])
+    client = type(
+        "C", (), {"models": type("M", (), {"generate_content": staticmethod(rec.next)})()}
+    )()
+    p = make_provider("google:gemini-3-pro", gateway="http://gw", token="t", client=client)
+    p.step("sys", [Message("user", text="task")], p.tools(), effort="xhigh")
+    assert rec.calls[0]["config"].thinking_config.thinking_level == level.XHIGH

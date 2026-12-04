@@ -39,6 +39,7 @@ from starlette.types import Receive, Scope, Send
 from wspx import __version__
 from wspx import project as project_snapshot
 from wspx.auth import TokenError, check_bearer, verify
+from wspx.config import Effort
 from wspx.control.backend import Backend
 from wspx.control.gateway_client import GatewayAdmin
 from wspx.control.mcp_server import build_server
@@ -104,6 +105,7 @@ class NewSession(BaseModel):
     trust_remote_code: bool = False
     engine: Literal["auto", "hf", "vllm"] = "auto"
     driver_images: Literal["auto", "off"] = "auto"
+    effort: Effort = "high"
     cpu: float | None = Field(None, gt=0, le=64)
     memory: int | None = Field(None, gt=0, le=1_048_576)
     packages: list[str] = Field(default_factory=list, max_length=64)

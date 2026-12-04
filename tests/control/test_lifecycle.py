@@ -413,3 +413,17 @@ def test_each_driver_start_gets_its_own_runner_id(tmp_path: Path) -> None:
     assert len(seen) == 2
     assert seen[0] != seen[1]
     assert all(r.startswith("r_") for r in seen)
+
+
+def test_the_drivers_effort_reaches_its_runner_and_its_forks(tmp_path: Path) -> None:
+    m, backend = manager(tmp_path)
+    seen: list[dict[str, str]] = []
+    backend.start_runner = lambda record, env: (  # type: ignore[method-assign]
+        seen.append(env) or FakeRunner()
+    )
+    sid = m.create(model="x", driver="google:gemini-3-pro", effort="xhigh").id
+    m.start_driver(sid)
+    assert seen[0]["WSPX_EFFORT"] == "xhigh"
+    assert m.get(sid).effort == "xhigh"
+    plain = m.create(model="x", driver="anthropic:claude-opus-5-5")
+    assert plain.effort == "high"

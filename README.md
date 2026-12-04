@@ -117,11 +117,12 @@ The agent that works in a session is its driver, set with `--driver` or in
 | `codex:<model>` | Codex CLI, headless on Modal |
 | `gemini-cli:<model>` | Gemini CLI, headless on Modal |
 
-An agent CLI gets wspx's tools only, is resumed while time is left
-(`wspx new --driver gemini-cli:gemini-3-pro --hours 2 "…"`), and is stopped if it
-answers with another model. Every driver's requests go through wspx's gateway,
-so your limits apply, and its messages, reasoning and token use are the
-session's leader trace.
+With `--hours`, a driver that stops early is told how much time is left and
+keeps going (`wspx new --driver gemini-cli:gemini-3-pro --hours 2 "…"`);
+`--effort` sets how hard it thinks (`minimal` to `max`, default `high`). An agent
+CLI gets wspx's tools only and is stopped if it answers with another model.
+Every driver's requests go through wspx's gateway, so your limits apply, and its
+messages, reasoning and token use are the session's leader trace.
 
 To drive a session from an agent on your own machine instead:
 
@@ -260,6 +261,7 @@ experts_implementation = "grouped_mm"   # and attn_implementation, passed to tra
 
 [driver]
 model = "anthropic:claude-opus-5-5"
+effort = "high"             # minimal, low, medium, high, xhigh or max
 deny_tools = ["run"]        # tools the agent is not offered
 images = "auto"             # "off" for a model without image input
 

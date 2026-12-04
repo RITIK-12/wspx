@@ -139,6 +139,7 @@ class SessionManager:
         trust_remote_code: bool = False,
         engine: str = "auto",
         driver_images: str = "auto",
+        effort: str = "high",
         cpu: float | None = None,
         memory: int | None = None,
         packages: list[str] | None = None,
@@ -192,6 +193,7 @@ class SessionManager:
             max_lab_s=max_lab_s,
             engine=engine,
             driver_images=driver_images,
+            effort=effort,
             cpu=cpu,
             memory=memory,
             packages=_packages(packages or []),
@@ -353,6 +355,7 @@ class SessionManager:
             trust_remote_code=parent.trust_remote_code,
             engine=parent.engine,
             driver_images=parent.driver_images,
+            effort=parent.effort,
             cpu=parent.cpu,
             memory=parent.memory,
             packages=parent.packages,
@@ -467,6 +470,7 @@ class SessionManager:
             "WSPX_TOOLS_DENY": ",".join(record.tools_deny),
             "WSPX_ATTACHMENTS": json.dumps(self.task_attachments(record)),
             "WSPX_DRIVER_IMAGES": record.driver_images,
+            "WSPX_EFFORT": record.effort,
             "WSPX_EXTRA_TOOLS": json.dumps(
                 [t.offered() for t in self.extra_tools(record).values()]
             ),

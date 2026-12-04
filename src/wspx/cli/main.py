@@ -300,6 +300,13 @@ def new(
     driver: Annotated[
         str | None, typer.Option("--driver", "-d", help="e.g. anthropic:claude-opus-5-5")
     ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option(
+            "--effort",
+            help="The driver's reasoning effort: minimal, low, medium, high, xhigh, max.",
+        ),
+    ] = None,
     gpu: Annotated[
         str | None, typer.Option("--gpu", help="e.g. L4, H100 or H100:8 (default: CPU)")
     ] = None,
@@ -363,6 +370,7 @@ def new(
             trust_remote_code=trust_remote_code or cfg.model.trust_remote_code,
             engine=cfg.lab.engine,
             driver_images=cfg.driver.images,
+            effort=effort or cfg.driver.effort,
             attachments=given,
             tools=[t.model_dump() for t in cfg.driver.tools],
             mcp=[m.model_dump() for m in cfg.driver.mcp],

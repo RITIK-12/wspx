@@ -117,8 +117,14 @@ class McpServer(_Section):
     """Send ``Authorization: Bearer`` with the token stored by ``wspx keys set mcp:<name>``."""
 
 
+Effort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
+"""How hard the driver model thinks; each provider takes the nearest it offers."""
+
+
 class DriverSection(_Section):
     model: str | None = None
+    effort: Effort = "high"
+    """The driver model's reasoning effort (``wspx new --effort``)."""
     deny_tools: list[str] = Field(default_factory=list)
     """Tools the driver is not offered and may not call, e.g. ``["run", "export"]``."""
     images: Literal["auto", "off"] = "auto"

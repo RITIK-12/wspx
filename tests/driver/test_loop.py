@@ -320,3 +320,70 @@ def test_checkpoints_keep_provider_native_output() -> None:
         back = load_message(json.loads(json.dumps(dump_message(msg))))
         assert back.native == expect
         assert back.tool_calls == msg.tool_calls
+
+
+def test_a_model_that_stops_early_keeps_going_until_its_deadline() -> None:
+    """Seen live: a 2-hour run on the google: driver ended whenever the model stopped on its
+    own; the API drivers now keep going, as the CLI drivers do."""
+    import time
+
+    cfg = RunnerConfig("sys", "task", deadline=time.time() + 3600)
+
+    def script() -> Iterator[Turn]:
+        yield done("my first idea failed")
+        cfg.deadline = time.time() + 60  # inside the wrap-up window now
+        yield done("final report")
+
+    p = Scripted(script())
+    h = hooks()
+    result = Runner(p, h, cfg).run()
+    assert result.status == "done"
+    assert result.final_text == "final report"
+    assert "near the deadline" in result.reason
+    asked = p.requests[1][-1]
+    assert asked.role == "user"
+    assert "of wall-clock time are left" in asked.text
+    assert any(e["type"] == "notes" for e in h.events)  # in the trace too
+
+
+def test_without_a_deadline_the_model_decides_when_it_is_done() -> None:
+    p = Scripted([done("all done")])
+    result = Runner(p, hooks(), RunnerConfig("sys", "task")).run()
+    assert result.reason == "the model finished"
+    assert len(p.requests) == 1
+
+
+def test_a_run_past_its_deadline_ends_without_another_request() -> None:
+    import time
+
+    p = Scripted([])
+    result = Runner(p, hooks(), RunnerConfig("sys", "task", deadline=time.time() - 1)).run()
+    assert result.reason == "time is up"
+    assert p.requests == []
+
+
+def test_the_runner_gets_the_sessions_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wspx.driver import run
+
+    seen: dict[str, Any] = {}
+
+    class Capture:
+        def __init__(self, provider: Any, hooks: Any, config: RunnerConfig) -> None:
+            seen["deadline"] = config.deadline
+            seen["effort"] = config.effort
+
+        def run(self) -> Any:
+            return None
+
+    monkeypatch.setattr(run, "Runner", Capture)
+    env = {
+        "WSPX_CONTROL_URL": "http://c",
+        "WSPX_GATEWAY_URL": "http://g",
+        "WSPX_SESSION": "s",
+        "WSPX_RUNNER_TOKEN": "r",
+        "WSPX_LLM_TOKEN": "l",
+        "WSPX_DEADLINE": "1900000000.5",
+        "WSPX_EFFORT": "xhigh",
+    }
+    run.run_from_env(env, provider=Scripted([]))
+    assert seen == {"deadline": 1900000000.5, "effort": "xhigh"}

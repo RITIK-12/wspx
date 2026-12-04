@@ -181,6 +181,7 @@ def run_from_env(
         attachments=json.loads(env.get("WSPX_ATTACHMENTS") or "[]"),
         vision=env.get("WSPX_DRIVER_IMAGES", "auto") != "off",
         extra_tools=json.loads(env.get("WSPX_EXTRA_TOOLS") or "[]"),
+        deadline=float(env["WSPX_DEADLINE"]) if env.get("WSPX_DEADLINE") else None,
     )
     return Runner(provider, hooks.hooks(), config).run()
 

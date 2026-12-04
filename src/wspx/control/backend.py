@@ -29,6 +29,8 @@ class SessionRecord:
     """What generates in the lab: ``hf`` (transformers) or ``vllm`` (beside it)."""
     driver_images: str = "auto"
     """``off`` when the driver model takes no images."""
+    effort: str = "high"
+    """The driver model's reasoning effort."""
     cpu: float | None = None
     memory: int | None = None
     """The lab's CPU cores and MiB (``[lab] cpu``, ``memory``)."""

@@ -91,3 +91,10 @@ class TestConfig:
         nested.mkdir(parents=True)
         assert find_config(nested) == tmp_path / "wspx.toml"
         assert WspxConfig.discover(nested).driver.model == "openai:gpt-6"
+
+
+def test_the_drivers_effort_is_one_of_the_known_levels() -> None:
+    assert WspxConfig.from_toml('[driver]\neffort = "xhigh"').driver.effort == "xhigh"
+    assert WspxConfig.from_toml("").driver.effort == "high"
+    with pytest.raises(ConfigError, match="effort"):
+        WspxConfig.from_toml('[driver]\neffort = "turbo"')
