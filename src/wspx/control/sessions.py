@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import secrets
 import threading
@@ -41,6 +42,7 @@ MISSED_BUSY = 8
 lease (``LEASE_S``) keeps it alive that long anyway. Seen live: a lab was given up on
 mid-eval after three late answers."""
 RECENT_CALL_S = 120.0
+log = logging.getLogger(__name__)
 STORE_SERVED = frozenset({"arch"})
 _CODE_RE = re.compile(r"\b([EW]\d{3})\b")
 _DIAG_RE = re.compile(r"^\s*([EW]\d{3}\b.*)$", re.MULTILINE)
@@ -847,14 +849,22 @@ class SessionManager:
         self._save(record)
 
     def _settle(self, record: SessionRecord, result: dict[str, Any]) -> None:
-        """Grade what the lab could not (external labels, LLM judges) before anyone sees it."""
+        """Grade what the lab could not (external labels, LLM judges) before anyone sees it.
+
+        Never raises: a grading failure keeps the lab's result with a note and fails the
+        call, which is traced like any other. Seen live: a TypeError here escaped as a 500,
+        and the call (15 GPU-minutes of placebo runs) appeared nowhere in the trace."""
         if not (result.get("data") or {}).get("settle"):
             return
         try:
             self.grading.settle(record.id, record.driver, result, store=self.store)
-        except WspxError as exc:
+        except Exception as exc:
+            if not isinstance(exc, WspxError):
+                log.exception("grading %s's result failed", record.id)
             (result.get("data") or {}).pop("settle", None)
-            result["summary"] = (result.get("summary") or "") + f"\n  ! grading failed: {exc}"
+            why = str(exc) if isinstance(exc, WspxError) else f"{type(exc).__name__}: {exc}"
+            result["summary"] = (result.get("summary") or "") + f"\n  ! grading failed: {why}"
+            result["ok"] = False
 
     def ingest_hook(self, sid: str, client: str, payload: dict[str, Any]) -> list[str]:
         """A local agent's hook (``wspx connect``) as trace events: the user's prompt as a

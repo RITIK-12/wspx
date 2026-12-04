@@ -236,6 +236,27 @@ def test_a_null_band_on_an_external_label_benchmark_is_graded_and_kept(tmp_path:
         client.__exit__(None, None, None)
 
 
+def test_a_grading_failure_is_a_traced_failed_call_not_a_500(tmp_path: Path) -> None:
+    client, manager, sid, tool = _hidden_session(tmp_path)
+    try:
+
+        def broken(*args: Any, **kwargs: Any) -> int:
+            raise TypeError("float() argument must be a string or a real number, not 'NoneType'")
+
+        manager.grading.settle = broken
+        out = tool("compare", {"suite": "hidden"})
+        assert out["ok"] is False
+        assert "grading failed: TypeError: float()" in out["summary"]
+        assert "graded outside the lab" in out["summary"]  # the lab's answer is kept
+        call = manager.trace.calls(sid)[-1]
+        assert call["tool"] == "compare"
+        assert call["ok"] == 0
+        assert "grading failed" in call["error"]
+        assert call["latency"] > 0
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_a_settle_entry_with_null_deltas_grades(tmp_path: Path) -> None:
     from wspx.control.grading import Grading
 
@@ -274,7 +295,7 @@ def test_a_settle_entry_with_null_deltas_grades(tmp_path: Path) -> None:
         "null": {"suite": "s", "reference": "t0", "deltas": [None, None], "kl": 0.00225},
     }
     result = {"summary": "", "ok": True, "data": {"settle": [entry]}}
-    grading.settle("sess", None, result)
+    assert grading.settle("sess", None, result) == 1
     assert result["ok"]
     assert "null" not in result["data"]["compare"]
     assert result["data"]["compare"]["delta"] == 0.0

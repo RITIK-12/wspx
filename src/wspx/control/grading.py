@@ -16,6 +16,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
 import math
 import re
 import time
@@ -29,6 +30,7 @@ from wspx.auth import mint
 from wspx.errors import WspxError
 from wspx.testing import grade, runner
 
+log = logging.getLogger(__name__)
 _SUITE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
 DEFAULT_JUDGE = "claude-haiku-5-5"
 
@@ -165,31 +167,44 @@ class Grading:
 
     def settle(
         self, session: str, driver: str | None, result: dict[str, Any], *, store: Any = None
-    ) -> None:
-        """Grade what a ``test`` or ``compare`` result left open, in place. ``store`` (the
-        control plane's) is where null bands built from placebo runs are kept, so later calls
-        and the UI read them."""
+    ) -> int:
+        """Grade what a ``test`` or ``compare`` result left open, in place; returns how many
+        of its entries were graded. ``store`` (the control plane's) is where null bands built
+        from placebo runs are kept, so later calls and the UI read them."""
         data = result.get("data") or {}
         entries = data.pop("settle", None)
         if not entries:
-            return
+            return 0
         judge = self.judge_for(session, driver)
         lines: list[str] = []
         views: list[dict[str, Any]] = []
         notes: list[str] = []
         compared: dict[str, Any] | None = None
+        graded = 0
         for e in entries:
-            current, reference, band = self._settle_entry(e, judge, notes, store)
-            if e.get("mode") == "compare" and reference is not None:
-                compared = runner.compare(current, reference, null=band)
-                label = e.get("vs_label") or "parent"
-                lines.append(runner.render_compare(compared, "working tree", label))
-            else:
-                lines.append(
-                    runner.summary(current, vs=reference, vs_label=e.get("vs_label"), null=band)
-                )
-                views.append(runner.driver_view(current))
-        if compared is not None:
+            try:
+                current, reference, band = self._settle_entry(e, judge, notes, store)
+                if e.get("mode") == "compare" and reference is not None:
+                    compared = runner.compare(current, reference, null=band)
+                    label = e.get("vs_label") or "parent"
+                    lines.append(runner.render_compare(compared, "working tree", label))
+                else:
+                    lines.append(
+                        runner.summary(current, vs=reference, vs_label=e.get("vs_label"), null=band)
+                    )
+                    views.append(runner.driver_view(current))
+            except Exception as exc:  # one entry failing keeps the others, and the call
+                if not isinstance(exc, WspxError):
+                    log.exception("grading %s failed", e.get("suite"))
+                why = str(exc) if isinstance(exc, WspxError) else f"{type(exc).__name__}: {exc}"
+                notes.append(f"{e.get('suite')}: grading failed: {why}")
+                lines.append(f"{e.get('suite')}: not graded")
+                continue
+            graded += 1
+        if not graded:  # the lab's answer stands, with why it could not be graded
+            lines = [str(result.get("summary") or "")]
+            result["ok"] = False
+        elif compared is not None:
             data["compare"] = compared
         else:
             data["runs"] = views
@@ -198,6 +213,7 @@ class Grading:
         if notes:
             text += "\n" + "\n".join(f"  ! {n}" for n in dict.fromkeys(notes))
         result["summary"] = text
+        return graded
 
     def _settle_entry(
         self, e: dict[str, Any], judge: grade.Judge, notes: list[str], store: Any
