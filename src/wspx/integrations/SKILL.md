@@ -37,7 +37,8 @@ The tools come in groups; each description starts with its group.
 4. **[edit] edit / check** — stage an op (`project_out`, `ablate`, `scale`,
    `bake_steer`, `rank_one_write`, `transplant`, `fit_write` to fit a rank-k change
    to input/output pairs, `fit_lowrank` to learn low-rank changes on several layers
-   from prompts and completions, `placebo` for a control, …), checked statically
+   and on selected experts (`…experts.down[70]`) from prompts (image chats too) and
+   completions, `placebo` for a control, …), checked statically
    and numerically before it is staged; then `check` it: KL against the base on a
    canary (and an image canary on a vision-language model), perplexity, degenerate
    output and, with vLLM, whether vLLM took the edit (E111 if not: tests then

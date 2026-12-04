@@ -1191,8 +1191,18 @@ class Lab:
                 diag(
                     Code.REL_NORM,
                     f"fit_lowrank: loss {fit['loss_before']:.4f} → {fit['loss_after']:.4f} over "
-                    f"{fit['pairs']} pair(s) in {fit['steps']} steps (rank {fit['rank']}, "
-                    f"{len(fit['tensors'])} tensor(s))",
+                    f"{fit['pairs']} pair(s)"
+                    + (f" ({fit['with_pixels']} with images)" if fit["with_pixels"] else "")
+                    + f" in {fit['steps']} steps of {fit['passes']} pass(es) (rank {fit['rank']}, "
+                    f"{len(fit['tensors'])} matrices)"
+                    + (
+                        f"; {len(fit['experts_unchanged'])} selected expert(s) unchanged, as no "
+                        f"completion's loss reached them ({', '.join(fit['experts_unchanged'][:4])}"
+                        + ("…" if len(fit["experts_unchanged"]) > 4 else "")
+                        + ")"
+                        if fit["experts_unchanged"]
+                        else ""
+                    ),
                     severity=Severity.INFO,
                 )
             )
@@ -1247,32 +1257,47 @@ class Lab:
         steps: int = 30,
         lr: float = 1e-3,
         decay: float = 1e-4,
+        batch: int = 8,
     ) -> tuple[list[TensorDelta], dict[str, Any]]:
         """A low-rank change on each target matrix, learnt by a few gradient steps so the
         model writes each completion after its prompt (teacher-forced log likelihood, with an
         L2 penalty ``decay`` on the change). Several layers at once: the targets are fitted
-        together. Matrices of linear layers only (not stacks of experts)."""
+        together. Matrices of linear layers, and selected experts of a stack (one low-rank
+        change per expert). Prompts may be chats with images; ``batch`` pairs share a pass."""
         import torch.nn.functional as F
 
+        from wspx.lab import fit as fitting
         from wspx.lab.offload import refetch_weights
+        from wspx.lab.probe import _eager_experts
 
         if len(prompts) != len(completions) or not prompts:
             raise PatchError("fit_lowrank needs prompts and completions, one completion each")
-        if not 1 <= int(rank) <= 256 or not 1 <= int(steps) <= 500:
-            raise PatchError("fit_lowrank: rank 1-256 and steps 1-500")
+        if not 1 <= int(rank) <= 256 or not 1 <= int(steps) <= 500 or not 1 <= int(batch) <= 64:
+            raise PatchError("fit_lowrank: rank 1-256, steps 1-500 and batch 1-64")
         names = [targets] if isinstance(targets, str) else list(targets)
         found = [t for n in names for t in self.resolve(n)]
         if not found:
             raise PatchError("fit_lowrank: the targets name no tensor")
         layers: list[tuple[str, torch.nn.Module]] = []
+        experts: dict[str, list[int]] = {}
         for t in found:
             info = self.ir.params[t.param]
             module = self.model.get_submodule(info.module)
+            role = self.ir.primary_role(t.param)
+            if len(info.shape) == 3 and role is not None and role.kind == "expert":
+                if not all(s == slice(None) for s in t.index[1:]):
+                    raise PatchError(
+                        f"{t.address}: fit_lowrank fits whole expert matrices; select experts "
+                        "only (…experts.down[70] or [64:72])"
+                    )
+                picked = fitting.experts_of(t.index[0], int(info.shape[0]), t.address)
+                experts[t.param] = sorted({*experts.get(t.param, []), *picked})
+                continue
             weight = getattr(module, "weight", None)
             if len(info.shape) != 2 or not isinstance(module, torch.nn.Linear) or weight is None:
                 raise PatchError(
-                    f"{t.address}: fit_lowrank fits matrices of linear layers; this one is "
-                    f"{type(module).__name__} {tuple(info.shape)}"
+                    f"{t.address}: fit_lowrank fits matrices of linear layers and experts of a "
+                    f"stack; this one is {type(module).__name__} {tuple(info.shape)}"
                 )
             if all(t.param != n for n, _ in layers):
                 layers.append((t.param, module))
@@ -1284,9 +1309,15 @@ class Lab:
             a = (torch.randn(int(rank), int(in_f), generator=gen) / math.sqrt(in_f)).to(device)
             b = torch.zeros(int(out_f), int(rank), device=device)
             factors[name] = (a.requires_grad_(True), b.requires_grad_(True))
+        per_expert: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        for name, picked in experts.items():
+            d0, d1 = self.ir.params[name].shape[1:]
+            for e in picked:
+                u = torch.zeros(int(d0), int(rank), device=device)
+                v = (torch.randn(int(d1), int(rank), generator=gen) / math.sqrt(d1)).to(device)
+                per_expert[(name, e)] = (u.requires_grad_(True), v.requires_grad_(True))
         pairs = []
         for prompt, completion in zip(prompts, completions, strict=True):
-            p_ids = self.text.ids(prompt)
             if isinstance(completion, str):
                 if self.text.tokenizer is None:
                     raise PatchError("text completions need a tokenizer; give token ids")
@@ -1295,7 +1326,8 @@ class Lab:
                 c_ids = [int(t) for t in completion]
             if not c_ids:
                 raise PatchError("fit_lowrank: an empty completion")
-            pairs.append((p_ids, c_ids))
+            pairs.append((prompt, c_ids))
+        passes = fitting.chunks(self.text, pairs, batch=int(batch), device=device)
 
         def hook(name: str) -> Callable[..., Any]:
             def add(_m: Any, args: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
@@ -1305,36 +1337,72 @@ class Lab:
 
             return add
 
-        def loss_of() -> torch.Tensor:
-            total = torch.zeros((), device=device)
-            for p_ids, c_ids in pairs:
-                ids = torch.tensor([p_ids + c_ids], device=device)
-                logits = analysis.forward(self.model, self.ir, ids, torch.ones_like(ids))[0]
-                logp = torch.log_softmax(logits[len(p_ids) - 1 : -1].float(), dim=-1)
-                total = (
-                    total
-                    - logp[torch.arange(len(c_ids)), torch.tensor(c_ids, device=device)].mean()
-                )
-            reg = sum((a.pow(2).sum() + b.pow(2).sum()) for a, b in factors.values())
-            return total / len(pairs) + decay * reg
+        paths = fitting.ExpertPaths(
+            {n: p for n, p in self.model.named_parameters() if n in experts}, per_expert
+        )
+
+        entered = [0]
+
+        def enter(module: torch.nn.Module, *_: Any) -> None:
+            for name in experts:  # the stack as this module holds it for this pass
+                owner = self.ir.params[name].module
+                attr = name.removeprefix(f"{owner}.")
+                if "." not in attr and self.model.get_submodule(owner) is module:
+                    paths.watch(name, getattr(module, attr))
+            paths.__enter__()  # type: ignore[no-untyped-call]
+            entered[0] += 1
+
+        def leave(*_: Any) -> None:
+            paths.__exit__(None, None, None)  # type: ignore[no-untyped-call]
+            entered[0] -= 1
+            paths.clear()
+
+        def regulariser() -> torch.Tensor:
+            pieces = [*factors.values(), *per_expert.values()]
+            return sum((x.pow(2).sum() + y.pow(2).sum() for x, y in pieces), torch.zeros(()))
+
+        def nll(chunk: fitting.Chunk) -> torch.Tensor:
+            logits = analysis.forward(self.model, self.ir, chunk.ids, chunk.mask, chunk.extra)
+            return chunk.nll(logits)
+
+        def loss_now() -> float:
+            with torch.no_grad():
+                total = sum(float(nll(c)) for c in passes)
+                return total / len(pairs) + decay * float(regulariser())
 
         handles = [module.register_forward_hook(hook(name)) for name, module in layers]
+        for owner in dict.fromkeys(self.ir.params[n].module for n in experts):
+            sub = self.model.get_submodule(owner)
+            handles += [sub.register_forward_pre_hook(enter), sub.register_forward_hook(leave)]
         requires = {n: p.requires_grad for n, p in self.model.named_parameters()}
         for p in self.model.parameters():
             p.requires_grad_(False)
-        opt = torch.optim.Adam([x for pair in factors.values() for x in pair], lr=lr)
+        learnt = [x for pair in [*factors.values(), *per_expert.values()] for x in pair]
+        opt = torch.optim.Adam(learnt, lr=lr)
+        eager = _eager_experts(self.model) if experts else contextlib.nullcontext()
         try:
-            with torch.no_grad():
-                before = float(loss_of())
-            with torch.enable_grad(), refetch_weights(self.model):
-                for _ in range(int(steps)):
-                    opt.zero_grad()
-                    loss = loss_of()
-                    loss.backward()  # type: ignore[no-untyped-call]
-                    opt.step()
-            with torch.no_grad():
-                after = float(loss_of())
+            with eager:
+                before = loss_now()
+                missed = sorted(set(per_expert) - paths.hits)
+                if per_expert and len(missed) == len(per_expert):
+                    raise PatchError(
+                        "fit_lowrank: no prompt routed a token to the selected experts "
+                        f"({_display(self.ir, missed[0][0])}[{missed[0][1]}]…); pick experts "
+                        "these prompts use (trace shows the routed experts)"
+                    )
+                with torch.enable_grad(), refetch_weights(self.model):
+                    for _ in range(int(steps)):
+                        opt.zero_grad()
+                        for i, chunk in enumerate(passes):
+                            loss = nll(chunk) / len(pairs)
+                            if i == 0:
+                                loss = loss + decay * regulariser().to(loss.device)
+                            loss.backward()  # type: ignore[no-untyped-call]
+                        opt.step()
+                after = loss_now()
         finally:
+            while entered[0] > 0:  # a pass that raised inside an experts module
+                leave()
             for h in handles:
                 h.remove()
             for n, p in self.model.named_parameters():
@@ -1353,13 +1421,42 @@ class Lab:
                     rank=int(rank),
                 )
             )
+        # an expert no prompt routed to, or routed only where no completion's loss reached
+        # it, kept its zero factor: no change
+        unchanged = [k for k, (u, _) in per_expert.items() if k in missed or not bool(u.any())]
+        if per_expert and not layers and len(unchanged) == len(per_expert):
+            name, e = unchanged[0]
+            raise PatchError(
+                "fit_lowrank: no completion's loss reached the selected experts: they are "
+                f"routed only where no completion token is predicted ({_display(self.ir, name)}"
+                f"[{e}]…); pick experts these completions use"
+            )
+        for (name, e), (u, v) in per_expert.items():
+            if (name, e) in unchanged:
+                continue
+            deltas.append(
+                deltas_mod.lowrank(
+                    name,
+                    tuple(self.ir.params[name].shape),
+                    self.base_hash(name),
+                    u.detach().float(),
+                    v.detach().float(),
+                    index=(e, slice(None), slice(None)),
+                    op="fit_lowrank",
+                    rank=int(rank),
+                )
+            )
         fit = {
             "loss_before": before,
             "loss_after": after,
             "pairs": len(pairs),
+            "passes": len(passes),
             "steps": int(steps),
             "rank": int(rank),
-            "tensors": [_display(self.ir, n) for n, _ in layers],
+            "with_pixels": sum(c.pairs for c in passes if c.extra),
+            "tensors": [_display(self.ir, n) for n, _ in layers]
+            + [f"{_display(self.ir, n)}[{e}]" for n, e in per_expert if (n, e) not in unchanged],
+            "experts_unchanged": [f"{_display(self.ir, n)}[{e}]" for n, e in unchanged],
         }
         return deltas, fit
 

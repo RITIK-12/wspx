@@ -574,9 +574,11 @@ def fit_lowrank(
     steps: int = 30,
     lr: float = 0.001,
     decay: float = 0.0001,
+    batch: int = 8,
 ) -> list[TensorDelta]:
-    """Low-rank changes on several linear layers, learnt by gradient steps so the model
-    writes each completion after its prompt. It runs forward and backward passes, so the lab
+    """Low-rank changes on several linear layers and selected experts of a stack, learnt by
+    gradient steps so the model writes each completion after its prompt (chats with images
+    included; ``batch`` pairs share a pass). It runs forward and backward passes, so the lab
     runs it (``edit op="fit_lowrank"``); an op has no model to run."""
     raise PatchError("fit_lowrank runs in the lab: edit op='fit_lowrank'")
 

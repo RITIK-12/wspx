@@ -170,7 +170,7 @@ EDIT_OPS = {
     "placebo": "placebo(targets, *, strength=0.01, seed=0)",
     "fit_write": "fit_write(target, *, inputs, outputs, rank=1, ridge=0.001)",
     "fit_lowrank": "fit_lowrank(targets, *, prompts, completions, rank=4, steps=30, lr=0.001, "
-    "decay=0.0001)",
+    "decay=0.0001, batch=8)",
 }
 """The built-in ops ``edit`` stages, by signature (tests keep this in step with the ops)."""
 
@@ -189,8 +189,11 @@ class EditArgs(_Args):
         "random-direction control edit of relative norm strength. fit_write: the rank-k "
         "change that maps inputs (vectors in the target's input space) to outputs (its "
         "output space), by ridge least squares. fit_lowrank: low-rank changes on several linear "
-        "layers at once, learnt by a few gradient steps so the model writes each completion "
-        "after its prompt (pick targets with trace reference=… attribution). Merging uses "
+        "layers and selected experts of a stack (…experts.down[70], [64:72]: one change per "
+        "expert, re-encoded in the checkpoint's format) at once, learnt by a few gradient steps "
+        "so the model writes each completion after its prompt; prompts may be chats with "
+        "images, and batch pairs share a forward pass (pick targets with trace reference=… "
+        "attribution). Merging uses "
         "orthogonalize (vcs merge strategies).",
     )
     args: dict[str, Any] = Field(

@@ -400,3 +400,39 @@ def test_an_ir_from_an_older_capture_is_rebuilt(tmp_path: Path) -> None:
     assert old["version"] == IR_VERSION
     store.write_file(_ir_path(fp), json.dumps({**old, "version": 1}).encode())
     assert _cached_ir(store, fp) is None
+
+
+def test_fit_lowrank_learns_from_image_prompts_with_their_pixels(lab: Any) -> None:
+    # Seen live (0.3.1): fit_lowrank tokenized each prompt as text, so an image prompt kept
+    # its placeholder tokens and lost its pixels. Two images, one question, two answers:
+    # without the pixels the prompts are the same and no change can tell them apart.
+    from wspx.lab import analysis
+
+    seen: list[set[str]] = []
+    forward = analysis.forward
+
+    def spy(model: Any, ir: Any, ids: Any, mask: Any, extra: Any = None) -> Any:
+        seen.append(set(extra or {}))
+        return forward(model, ir, ids, mask, extra)
+
+    analysis.forward = spy
+    try:
+        ref = lab.edit_op(
+            "fit_lowrank",
+            targets=["L1.mlp.down", "lm_head.weight"],
+            prompts=[ask("prompts/frames/0.png"), ask("prompts/frames/1.png")],
+            completions=["y", "n"],
+            rank=4,
+            steps=80,
+            lr=0.05,
+        )
+    finally:
+        analysis.forward = forward
+    fit = ref.report.stats["fit"]
+    assert fit["with_pixels"] == 2
+    assert fit["passes"] == 1  # both pairs in one pass
+    assert seen
+    assert all("pixel_values" in keys for keys in seen)
+    # each answer learnt for its own image: well below ln 2, where identical prompts stop
+    assert fit["loss_after"] < 0.3, fit
+    assert "(2 with images)" in ref.summary
