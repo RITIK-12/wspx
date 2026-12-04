@@ -99,8 +99,15 @@ class Report(BaseModel):
                 head += f" · image canary KL {_small(stats['canary_image_kl'])}"
             served = stats.get("served")
             if isinstance(served, dict) and served.get("canaries"):
+                # the engines' own gap on the base says how far apart their canaries start
                 parts = [
-                    f"{kind} {_small(row['served_kl'])} (transformers {_small(row['staged_kl'])})"
+                    f"{kind} {_small(row['served_kl'])} (transformers {_small(row['staged_kl'])}"
+                    + (
+                        f"; engines {_small(row['base_gap'])} apart at base"
+                        if row.get("base_gap") is not None
+                        else ""
+                    )
+                    + ")"
                     for kind, row in served["canaries"].items()
                 ]
                 head += " · served KL vs base " + ", ".join(parts)

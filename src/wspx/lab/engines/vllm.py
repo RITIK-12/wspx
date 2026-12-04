@@ -75,6 +75,17 @@ RECIPES: dict[str, tuple[list[str], dict[str, str]]] = {
         {"VLLM_USE_V2_MODEL_RUNNER": "1"},
     ),
 }
+IMAGE_MARKERS: dict[str, str] = {
+    "Inkling2LoopForConditionalGeneration": "<|content_image|>",
+    "Inkling2ForConditionalGeneration": "<|content_image|>",
+}
+"""Architectures whose vLLM processor expands each image's block marker into the marker and
+its pads (``vllm/models/inkling2/processing.py``), where transformers' chat template writes
+the marker and one pad and transformers' processor expands the pad. Seen live on
+Inkling-2-Mini: sent as transformers renders it, vLLM kept that pad as a stray text token
+after every image (the image canary was 38 tokens in vLLM, 37 in transformers), and after
+vision edits vLLM's image canary moved about four times as far as transformers'."""
+
 UNSERVED: dict[str, str] = {}
 """Model types vLLM cannot serve, with why (Inkling-2-Mini needs the pinned vLLM build of
 the vLLM lab image; vLLM 0.34.0 itself does not have it)."""
@@ -1241,12 +1252,14 @@ class VLLMEngine(Engine):
 
     def _requests(self, text: Text, prompts: Sequence[Prompt], batch: Any) -> list[dict[str, Any]]:
         out = []
+        architectures = getattr(getattr(self.model, "config", None), "architectures", None)
+        image_token = getattr(getattr(text.media, "processor", None), "image_token", None)
         for row, prompt in enumerate(prompts):
             if is_media(prompt) and text.media is not None:
                 rendered, images, videos = text.media._render(text.media.resolve(prompt))
                 out.append(
                     {
-                        "prompt": rendered,
+                        "prompt": vllm_text(rendered, architectures, image_token),
                         "images": [_png(im) for im in images],
                         "videos": [_npy(frames, meta) for frames, meta in videos],
                         "expect": int(batch.mask[row].sum()),
@@ -1593,6 +1606,15 @@ def _kl(p_log: Sequence[float], q_log: Sequence[float]) -> float:
     p, q = p[finite], q[finite]
     p, q = p - torch.logsumexp(p, 0), q - torch.logsumexp(q, 0)
     return float((p.exp() * (p - q)).sum())
+
+
+def vllm_text(rendered: str, architectures: Sequence[str] | None, image_token: Any) -> str:
+    """A media prompt as transformers rendered it, as vLLM's processor for the architecture
+    takes it (see ``IMAGE_MARKERS``): each image's marker without the pad after it."""
+    marker = next((IMAGE_MARKERS[a] for a in architectures or [] if a in IMAGE_MARKERS), None)
+    if marker is None or not isinstance(image_token, str) or not image_token:
+        return rendered
+    return rendered.replace(marker + image_token, marker)
 
 
 def _png(image: Any) -> str:

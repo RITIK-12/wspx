@@ -397,3 +397,57 @@ def test_values_vllm_holds_but_answers_otherwise_on_are_named_as_such(tmp_path: 
     assert "compute this part of the model differently" in report.summary()
     with pytest.raises(WspxError, match="vLLM holds the values pushed"):
         lab.complete(PROMPTS, max_tokens=2)
+
+
+INKLING_IMAGE = "<|content_image|><|unused_200054|>"
+
+
+def test_inkling_image_prompts_reach_vllm_without_a_stray_pad() -> None:
+    # Seen live (0.3.1): the image canary was 38 tokens in vLLM and 37 in transformers. The
+    # chat template writes the marker and one pad, which transformers' processor expands;
+    # vLLM's expands the marker into marker and pads, and kept the template's pad as text.
+    from types import SimpleNamespace
+
+    from wspx.lab.engines.vllm import VLLMEngine, vllm_text
+
+    rendered = f"<|message_user|>{INKLING_IMAGE}{INKLING_IMAGE}<|content_text|>Which?"
+    sent = vllm_text(rendered, ["Inkling2LoopForConditionalGeneration"], "<|unused_200054|>")
+    assert sent == "<|message_user|><|content_image|><|content_image|><|content_text|>Which?"
+    assert vllm_text(rendered, ["Qwen3VLForConditionalGeneration"], "<|image_pad|>") == rendered
+    assert vllm_text(rendered, None, None) == rendered
+
+    class Media:
+        processor = SimpleNamespace(image_token="<|unused_200054|>")
+
+        def resolve(self, prompt: Any) -> Any:
+            return prompt
+
+        def _render(self, prompt: Any) -> Any:
+            return rendered, [], []
+
+    engine = SimpleNamespace(
+        model=SimpleNamespace(
+            config=SimpleNamespace(architectures=["Inkling2LoopForConditionalGeneration"])
+        )
+    )
+    text = SimpleNamespace(media=Media())
+    batch = SimpleNamespace(mask=torch.ones(1, 7, dtype=torch.long))
+    (request,) = VLLMEngine._requests(engine, text, [{"messages": []}], batch)  # type: ignore[arg-type]
+    assert request["prompt"] == sent
+    assert request["expect"] == 7  # transformers' length, still checked against vLLM's
+
+
+def test_the_check_line_says_how_far_apart_the_engines_start() -> None:
+    from wspx.diagnostics import Report
+
+    report = Report()
+    report.stats.update(
+        canary_kl=0.007,
+        served={
+            "canaries": {
+                "image": {"served_kl": 0.021, "staged_kl": 0.005, "base_gap": 0.0123},
+            }
+        },
+    )
+    line = report.summary().splitlines()[1]
+    assert "image 0.021 (transformers 0.005; engines 0.012 apart at base)" in line, line
