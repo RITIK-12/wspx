@@ -308,3 +308,53 @@ class TestProbesAndTraces:
         )
         assert len(attr.data["ranking"]) >= 4
         assert all(p.requires_grad for p in model.parameters())
+
+
+def test_expert_probes_see_what_each_routed_expert_read_and_wrote() -> None:
+    """trace and activations read experts through their per-expert slices: what the capture
+    says each routed expert read must be the tokens routed to it, and what each fed its down
+    projection at the last token, times its routing weight, must add up to the experts
+    module's own output there."""
+    from tests.lab.test_fit import tiny_moe
+    from wspx.lab.ir.capture import build_ir
+    from wspx.lab.probe import expert_inputs, expert_writers, expert_writes
+
+    model = tiny_moe()
+    ir = build_ir(model)
+    up, down = (f"model.layers.1.mlp.experts.{n}" for n in ("gate_up_proj", "down_proj"))
+    assert down in expert_writers(ir)
+    assert up not in expert_writers(ir)
+    module = model.get_submodule(ir.params[down].module)
+    ids = torch.tensor([[3, 9, 27, 81, 5, 7]])
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+    outputs: list[torch.Tensor] = []
+    hooks = [
+        module.register_forward_pre_hook(
+            lambda _m, args: seen.append((args[0].detach().clone(), args[1].detach().clone()))
+        ),
+        module.register_forward_hook(lambda _m, _a, out: outputs.append(out.detach().clone())),
+    ]
+    try:
+        with torch.no_grad(), expert_inputs(model, ir, [up]) as read:
+            model(input_ids=ids)
+        with torch.no_grad(), expert_writes(model, ir) as wrote:
+            model(input_ids=ids)
+    finally:
+        for h in hooks:
+            h.remove()
+    hidden, routed = seen[0]
+    n = ir.params[up].shape[0]
+    want, count = torch.zeros(n, hidden.shape[-1]), torch.zeros(n)
+    for token, experts in zip(hidden.reshape(-1, hidden.shape[-1]), routed, strict=True):
+        for e in experts.tolist():
+            want[e] += token.abs().float()
+            count[e] += 1
+    assert torch.equal(read.counts[up].cpu(), count)
+    assert torch.allclose(read.sums[up].cpu(), want, atol=1e-4)
+    (experts,) = wrote.calls[down]
+    assert experts  # the last token was routed to some experts
+    weight = model.get_parameter(down).detach().float()
+    total = sum(w * (weight[e] @ a) for e, (a, w) in experts.items())
+    assert torch.allclose(
+        total, outputs[-1].reshape(-1, outputs[-1].shape[-1])[-1].float(), atol=1e-5
+    )

@@ -309,6 +309,25 @@ def test_mxfp4_matches_transformers_and_edits_stay_in_their_blocks() -> None:
     assert moved == [[1, 5, 1]]
 
 
+def test_mxfp8_blocks_decode_and_an_edit_moves_only_its_block() -> None:
+    w = torch.randn(8, 96)
+    values, exps = quant.mxfp8_encode(w)  # float8 values, an E8M0 exponent per 32
+    assert exps.shape == (8, 3)
+    t = {"m.weight": values, "m.weight_scale": exps}
+    fmt = _only(quant.formats(_hdr(t)))
+    assert fmt.kind == "mxfp8"
+    x = quant.decode(fmt, t)
+    assert torch.equal(x, quant.mxfp8_decode(values, exps))
+    assert torch.allclose(x, w, rtol=0.07, atol=1e-6)  # e4m3: three mantissa bits
+    delta = torch.zeros_like(w)
+    delta[2, 40] = 0.5  # row 2, block 1
+    done = quant.requantize(fmt, t, delta)
+    assert done.blocks == 1
+    moved = (done.parts["m.weight"].float() != values.float()).nonzero().tolist()
+    assert moved
+    assert {(r, c // 32) for r, c in moved} == {(2, 1)}
+
+
 def test_modelopt_nvfp4_uses_its_global_scale() -> None:
     w = torch.randn(32, 64)
     scale_2 = (w.abs().max() / (6 * 448)).reshape(1)
