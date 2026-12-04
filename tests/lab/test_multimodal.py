@@ -62,6 +62,7 @@ def config(kind: str) -> Any:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["qwen3_vl", "glm4v", "qwen3_5", "gemma3"])
 def test_every_tool_works_on_a_vision_language_model(kind: str, tmp_path: Path) -> None:
     torch.manual_seed(0)

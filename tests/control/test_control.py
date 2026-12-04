@@ -435,10 +435,8 @@ def test_each_tool_call_is_counted_once_for_loop_detection(tmp_path: Path) -> No
         assert seen.count(("call", "arch")) == 1
 
 
-def test_lookups_that_miss_between_ones_that_match_are_not_a_loop(tmp_path: Path) -> None:
-    """Exploring a new model, an agent tries names that do not exist (E101) between many
-    that do; only the same diagnostic on calls in a row is a loop. One no-op edit after
-    another is still caught."""
+def _detecting() -> tuple[Any, list[str]]:
+    """A gateway that runs the real loop detector, and the actions it took."""
     from wspx.loops import LoopDetector
 
     detector = LoopDetector(threshold=3)
@@ -457,11 +455,19 @@ def test_lookups_that_miss_between_ones_that_match_are_not_a_loop(tmp_path: Path
         def pause(self, sid: str, reason: str) -> None:
             pass
 
+    return Gateway(), actions
+
+
+def test_lookups_that_miss_between_ones_that_match_are_not_a_loop(tmp_path: Path) -> None:
+    """Exploring a new model, an agent tries names that do not exist (E101) between many
+    that do; only the same diagnostic on calls in a row is a loop. One no-op edit after
+    another is still caught."""
+    gateway, actions = _detecting()
     client, manager = make(tmp_path)
     with client:
         sid = client.post("/api/sessions", json={"model": "tiny"}, headers=USER).json()["id"]
         wait(lambda: sid in manager.labs)
-        manager.gateway = Gateway()  # type: ignore[assignment]
+        manager.gateway = gateway
         for _ in range(4):
             assert not manager.tool(sid, "arch", {"scope": "no.such.weights*"}, source="driver")[
                 "ok"
@@ -482,29 +488,12 @@ def test_parallel_misses_in_one_response_are_one_step(tmp_path: Path) -> None:
     and the fourth E101 stopped the session before the model could read the nudge. A
     response's calls are one decision: a run counts once per response, and a stop waits
     for a response after the nudge."""
-    from wspx.loops import LoopDetector
-
-    detector = LoopDetector(threshold=3)
-    actions: list[str] = []
-
-    class Gateway:
-        def observe(
-            self, sid: str, kind: str, key: Any, label: str = "", step: int | None = None
-        ) -> Any:
-            verdict = detector.observe(sid, kind, key, label=label, step=step)
-            if verdict is None:
-                return None
-            actions.append(verdict.action)
-            return verdict.to_dict()
-
-        def pause(self, sid: str, reason: str) -> None:
-            pass
-
+    gateway, actions = _detecting()
     client, manager = make(tmp_path)
     with client:
         sid = client.post("/api/sessions", json={"model": "tiny"}, headers=USER).json()["id"]
         wait(lambda: sid in manager.labs)
-        manager.gateway = Gateway()  # type: ignore[assignment]
+        manager.gateway = gateway
         missing = [{"scope": f"no.such.weights{i}*"} for i in range(6)]
 
         def respond(turn: int, calls: list[dict[str, Any]]) -> list[str]:
