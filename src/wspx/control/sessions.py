@@ -682,7 +682,12 @@ class SessionManager:
         if result is None:
             if sid not in self.labs:
                 note = "(lab cold start {:.0f} s)"
-            ctx = {"caller": source, "driver": record.driver, **(context or {})}
+            ctx = {
+                "caller": source,
+                "driver": record.driver,
+                "labelled": self.grading.labelled(),  # names only: which suites it can grade
+                **(context or {}),
+            }
             tool = self.extra_tools(record).get(name) if name not in TOOLS else None
             try:
                 if name == "jobs":
@@ -846,7 +851,7 @@ class SessionManager:
         if not (result.get("data") or {}).get("settle"):
             return
         try:
-            self.grading.settle(record.id, record.driver, result)
+            self.grading.settle(record.id, record.driver, result, store=self.store)
         except WspxError as exc:
             (result.get("data") or {}).pop("settle", None)
             result["summary"] = (result.get("summary") or "") + f"\n  ! grading failed: {exc}"

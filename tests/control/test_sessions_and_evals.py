@@ -185,6 +185,101 @@ def test_labels_stay_with_the_control_plane_and_grade_the_labs_answers(tmp_path:
         assert (manager.private / "labels" / "hidden.json").is_file()
 
 
+HIDDEN = (
+    "from wspx.testing import Benchmark\n"
+    "class Hidden(Benchmark):\n"
+    "    name = 'hidden'\n"
+    "    labels = 'external'\n"
+    "    max_tokens = 2\n"
+    "    def items(self):\n"
+    "        return [{'id': f'h{i}', 'prompt': [1, 9, 2, 20 + i]} for i in range(4)]\n"
+)
+
+
+def _hidden_session(tmp_path: Path) -> tuple[Any, Any, str, Any]:
+    (tmp_path / "wtests").mkdir()
+    (tmp_path / "wtests" / "bench.py").write_text(HIDDEN)
+    client, manager = make(tmp_path)
+    client.__enter__()
+    sid = client.post("/api/sessions", json={"model": "tiny"}, headers=USER).json()["id"]
+    wait(lambda: sid in manager.labs)
+
+    def tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        r = client.post(f"/api/sessions/{sid}/tools/{name}", json={"args": args}, headers=USER)
+        assert r.status_code == 200, r.text
+        out: dict[str, Any] = r.json()
+        return out
+
+    return client, manager, sid, tool
+
+
+def test_a_null_band_on_an_external_label_benchmark_is_graded_and_kept(tmp_path: Path) -> None:
+    # seen live (0.3.1): `compare erqa size=full null=2` ran its placebos, then answered 500
+    client, _, sid, tool = _hidden_session(tmp_path)
+    try:
+        rows = "\n".join(json.dumps({"id": f"h{i}", "label": "nope"}) for i in range(4))
+        client.put("/api/labels/hidden", content=rows, headers=USER)
+        edit = tool("edit", {"op": "scale", "args": {"targets": "L1.mlp.down", "factor": 4.0}})
+        assert edit["ok"], edit["summary"]
+        out = tool("compare", {"suite": "hidden", "null": 2})
+        assert out["ok"], out["summary"]
+        agg = out["data"]["compare"]
+        assert len(agg["null"]["deltas"]) == 2
+        assert all(isinstance(d, float) for d in agg["null"]["deltas"])
+        assert agg["outside_null"] is False  # nothing passes anywhere: no change, inside
+        assert "null band (2 placebo edits" in out["summary"]
+        again = tool("compare", {"suite": "hidden"})  # no null=: the kept band
+        assert again["data"]["compare"]["null"]["deltas"] == agg["null"]["deltas"]
+        runs = client.get(f"/api/sessions/{sid}/runs", headers=USER)  # the UI reads the band
+        assert runs.status_code == 200
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_a_settle_entry_with_null_deltas_grades(tmp_path: Path) -> None:
+    from wspx.control.grading import Grading
+
+    grading = Grading(tmp_path / "private")
+    grading.set_labels("s", {"a": "x", "b": "y"})
+
+    def run(tree: str, answer: str) -> dict[str, Any]:
+        checks = [
+            {
+                "item": i,
+                "kind": "bench",
+                "passed": False,
+                "score": None,
+                "deferred": {"kind": "label", "item": i, "answers": [answer], "grade": "exact"},
+            }
+            for i in ("a", "b")
+        ]
+        return {
+            "suite": "s",
+            "tree": tree,
+            "split": "dev",
+            "seed": 0,
+            "n": 2,
+            "passed": 0,
+            "checks": checks,
+            "pending": 2,
+        }
+
+    entry = {
+        "mode": "compare",
+        "suite": "s",
+        "labels": "external",
+        "pending": 4,
+        "run": run("t1", "x"),
+        "vs": run("t0", "y"),
+        "null": {"suite": "s", "reference": "t0", "deltas": [None, None], "kl": 0.00225},
+    }
+    result = {"summary": "", "ok": True, "data": {"settle": [entry]}}
+    grading.settle("sess", None, result)
+    assert result["ok"]
+    assert "null" not in result["data"]["compare"]
+    assert result["data"]["compare"]["delta"] == 0.0
+
+
 def test_results_posted_from_outside_show_with_the_labs(tmp_path: Path) -> None:
     client, manager = make(tmp_path)
     with client:

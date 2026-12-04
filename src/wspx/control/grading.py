@@ -69,6 +69,12 @@ class Grading:
         path = self._labels_path(suite)
         return json.loads(path.read_text()) if path.is_file() else None
 
+    def labelled(self) -> list[str]:
+        """The suites whose labels this control plane holds (names only: a lab may know which
+        of its suites can be graded, never a label)."""
+        folder = self.private / "labels"
+        return sorted(p.stem for p in folder.glob("*.json")) if folder.is_dir() else []
+
     def list_labels(self) -> list[dict[str, Any]]:
         folder = self.private / "labels"
         if not folder.is_dir():
@@ -157,8 +163,12 @@ class Grading:
 
     # ------------------------------------------------------------------ settling results
 
-    def settle(self, session: str, driver: str | None, result: dict[str, Any]) -> None:
-        """Grade what a ``test`` or ``compare`` result left open, in place."""
+    def settle(
+        self, session: str, driver: str | None, result: dict[str, Any], *, store: Any = None
+    ) -> None:
+        """Grade what a ``test`` or ``compare`` result left open, in place. ``store`` (the
+        control plane's) is where null bands built from placebo runs are kept, so later calls
+        and the UI read them."""
         data = result.get("data") or {}
         entries = data.pop("settle", None)
         if not entries:
@@ -169,40 +179,16 @@ class Grading:
         notes: list[str] = []
         compared: dict[str, Any] | None = None
         for e in entries:
-            labels = self.labels(e["suite"]) if e.get("labels") == "external" else None
-            runs: list[runner.RunResult | None] = []
-            for key, rel in (("run", e.get("rel")), ("vs", e.get("vs_rel"))):
-                raw = e.get(key)
-                if raw is None:
-                    runs.append(None)
-                    continue
-                try:
-                    report = grade.resolve(raw, labels=labels, judge=judge)
-                except WspxError as exc:
-                    report = {"unsettled": raw.get("pending", 0), "missing_labels": []}
-                    notes.append(f"{e['suite']}: {exc}")
-                if report.get("missing_labels"):
-                    notes.append(
-                        f"{e['suite']}: no label for item(s) "
-                        f"{', '.join(report['missing_labels'])}; "
-                        f"`wspx evals labels set {e['suite']} <labels.jsonl>`"
-                    )
-                if rel:
-                    self.keep_run(rel, raw)
-                runs.append(runner.RunResult.from_dict(raw))
-            current, reference = runs
-            assert current is not None
-            band = runner.NullBand.from_dict(e["null"]) if e.get("null") else None
+            current, reference, band = self._settle_entry(e, judge, notes, store)
             if e.get("mode") == "compare" and reference is not None:
                 compared = runner.compare(current, reference, null=band)
+                label = e.get("vs_label") or "parent"
+                lines.append(runner.render_compare(compared, "working tree", label))
+            else:
                 lines.append(
-                    runner.render_compare(compared, "working tree", e.get("vs_label") or "parent")
+                    runner.summary(current, vs=reference, vs_label=e.get("vs_label"), null=band)
                 )
-                continue
-            lines.append(
-                runner.summary(current, vs=reference, vs_label=e.get("vs_label"), null=band)
-            )
-            views.append(runner.driver_view(current))
+                views.append(runner.driver_view(current))
         if compared is not None:
             data["compare"] = compared
         else:
@@ -213,9 +199,90 @@ class Grading:
             text += "\n" + "\n".join(f"  ! {n}" for n in dict.fromkeys(notes))
         result["summary"] = text
 
+    def _settle_entry(
+        self, e: dict[str, Any], judge: grade.Judge, notes: list[str], store: Any
+    ) -> tuple[runner.RunResult, runner.RunResult | None, runner.NullBand | None]:
+        labels = self.labels(e["suite"]) if e.get("labels") == "external" else None
+        runs: list[runner.RunResult | None] = []
+        for key, rel in (("run", e.get("rel")), ("vs", e.get("vs_rel"))):
+            raw = e.get(key)
+            runs.append(None if raw is None else self._grade_run(e, raw, rel, labels, judge, notes))
+        current, reference = runs
+        assert current is not None
+        return current, reference, self._band(e, reference, labels, judge, notes, store)
+
+    def _grade_run(
+        self,
+        e: dict[str, Any],
+        raw: dict[str, Any],
+        rel: str | None,
+        labels: dict[str, Any] | None,
+        judge: grade.Judge,
+        notes: list[str],
+    ) -> runner.RunResult:
+        try:
+            report = grade.resolve(raw, labels=labels, judge=judge)
+        except WspxError as exc:
+            report = {"unsettled": raw.get("pending", 0), "missing_labels": []}
+            notes.append(f"{e['suite']}: {exc}")
+        if report.get("missing_labels"):
+            notes.append(
+                f"{e['suite']}: no label for item(s) "
+                f"{', '.join(report['missing_labels'])}; "
+                f"`wspx evals labels set {e['suite']} <labels.jsonl>`"
+            )
+        if rel:
+            self.keep_run(rel, raw)
+        return runner.RunResult.from_dict(raw)
+
+    def _band(
+        self,
+        e: dict[str, Any],
+        reference: runner.RunResult | None,
+        labels: dict[str, Any] | None,
+        judge: grade.Judge,
+        notes: list[str],
+        store: Any,
+    ) -> runner.NullBand | None:
+        """The entry's null band: built here from the placebo runs the lab could not score,
+        else the lab's, else (for a comparison) the one kept for the reference. Never one
+        that is not finite."""
+        suite = e["suite"]
+        spec = e.get("null_runs")
+        if spec:
+            if reference is None or spec.get("reference") != reference.tree:
+                notes.append(f"{suite}: the placebo runs were not on the reference; no null band")
+                return None
+            deltas = [float(d) for d in spec.get("deltas") or []]
+            for item in spec.get("runs") or []:
+                placebo = self._grade_run(e, item["run"], item.get("rel"), labels, judge, notes)
+                try:
+                    deltas.append(float(runner.paired(placebo, reference).mean_delta))
+                except WspxError:
+                    deltas.append(math.nan)
+            band = runner.NullBand(
+                suite, str(spec["reference"]), deltas, float(spec["kl"]), list(spec["tensors"])
+            )
+            if not band.finite:
+                notes.append(
+                    f"{suite}: the placebo runs could not all be graded, so there is no null band"
+                )
+                return None
+            if store is not None and spec.get("rel"):
+                _check_rel(spec["rel"], "nulls/")
+                store.write_file(spec["rel"], json.dumps(band.to_dict(), sort_keys=True).encode())
+            return band
+        sent = runner.load_band(e.get("null"))
+        if sent is not None or e.get("mode") != "compare" or store is None:
+            return sent
+        if not e.get("null_rel") or reference is None:
+            return None
+        _check_rel(e["null_rel"], "nulls/")
+        kept = runner.load_band(store.read_file(e["null_rel"]))
+        return kept if kept is not None and kept.reference == reference.tree else None
+
     def keep_run(self, rel: str, run: dict[str, Any]) -> None:
-        if ".." in rel or rel.startswith("/"):
-            raise WspxError(f"bad run path {rel!r}")
+        _check_rel(rel)
         path = self.private / "graded" / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(run, sort_keys=True, default=str))
@@ -286,6 +353,13 @@ class Grading:
             return None
         out: list[dict[str, Any]] = json.loads(gzip.decompress(path.read_bytes()))
         return out
+
+
+def _check_rel(rel: str, prefix: str = "runs/") -> None:
+    """A path a lab named, where a run (``runs/``) or a null band (``nulls/``) is kept."""
+    rel = str(rel)
+    if ".." in rel.split("/") or not rel.startswith(prefix) or not rel.endswith(".json"):
+        raise WspxError(f"bad path {rel!r}")
 
 
 def _judge_model(driver: str | None) -> str:

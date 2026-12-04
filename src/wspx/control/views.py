@@ -292,8 +292,7 @@ def _row(
     try:
         cur = runner.RunResult.from_dict(run)
         ref = runner.RunResult.from_dict(there)
-        null_raw = store.read_file(f"nulls/{parent}/{run['suite']}/{name}")
-        band = runner.NullBand.from_dict(json.loads(null_raw)) if null_raw else None
+        band = runner.load_band(store.read_file(f"nulls/{parent}/{run['suite']}/{name}"))
         row["vs_parent"] = runner.compare(cur, ref, null=band)
         row["parent"] = (by_tree.get(parent) or [parent[:8]])[0]
     except Exception:  # an unpaired run still shows

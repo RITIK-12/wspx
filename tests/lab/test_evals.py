@@ -8,6 +8,7 @@ wspx. A blind suite's labels sat in the lab, where a ``run`` script could read t
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ import torch
 pytest.importorskip("transformers")
 
 from tests.lab.test_session import tiny_llama
+from wspx.errors import WspxError
 from wspx.lab.sdk import open_lab
 from wspx.lab.session import Lab
 from wspx.testing import grade, runner
@@ -201,3 +203,113 @@ def test_benchmark_needs_a_name() -> None:
 
     with pytest.raises(Exception, match="needs a name"):
         Nameless().suite()
+
+
+# Seen live (0.3.1, ERQA): `compare erqa null=2` ran two placebo evals, then answered 500. The
+# benchmark's labels sit with the control plane, so the lab scored each placebo NaN, kept a
+# band of NaNs, and the control plane's float(None) failed; every later compare against that
+# reference loaded the kept band and failed too.
+
+
+def _grade_as_control_plane(lab: Lab, tmp_path: Path, result: Any, labels: dict[str, Any]) -> Any:
+    from wspx.control.grading import Grading
+
+    grading = Grading(tmp_path / "private")
+    grading.set_labels("hidden", labels)
+    out = {"summary": result.summary, "ok": True, "data": result.data}
+    grading.settle("s", None, out, store=lab.store)
+    return out
+
+
+def _hidden_labels(lab: Lab) -> dict[str, Any]:
+    raw = lab.test("hidden").data["settle"][0]["run"]
+    labels = {c["item"]: c["deferred"]["answers"][0] for c in raw["checks"]}
+    labels["h0"] = "not what it said"
+    return labels
+
+
+def test_a_null_band_on_external_labels_is_built_by_the_control_plane(
+    lab: Lab, tmp_path: Path
+) -> None:
+    labels = _hidden_labels(lab)
+    lab.edit.scale("L1.mlp.down", factor=4.0)
+    out = lab.compare("hidden", null=2)
+    (entry,) = out.data["settle"]
+    assert entry["null"] is None  # the lab cannot score the placebos
+    assert len(entry["null_runs"]["runs"]) == 2
+    assert all(r["run"]["pending"] for r in entry["null_runs"]["runs"])
+    assert not lab.store.exists(entry["null_rel"])  # and keeps no band of NaNs
+    settled = _grade_as_control_plane(lab, tmp_path, out, labels)
+    agg = settled["data"]["compare"]
+    assert len(agg["null"]["deltas"]) == 2
+    assert all(math.isfinite(d) for d in agg["null"]["deltas"])
+    assert isinstance(agg["outside_null"], bool)
+    assert "null band (2 placebo edits" in settled["summary"]
+    assert lab.store.exists(entry["null_rel"])  # kept where the lab reads it
+
+    again = lab.compare("hidden")  # no null=: the kept band comes back
+    assert again.data["settle"][0]["null"]["deltas"] == agg["null"]["deltas"]
+    later = _grade_as_control_plane(lab, tmp_path, again, labels)
+    assert later["data"]["compare"]["null"]["deltas"] == agg["null"]["deltas"]
+
+    # a running lab on Modal does not see what the control plane wrote after it started: the
+    # control plane reads the band it kept
+    unseen = lab.compare("hidden")
+    unseen.data["settle"][0]["null"] = None
+    read = _grade_as_control_plane(lab, tmp_path, unseen, labels)
+    assert read["data"]["compare"]["null"]["deltas"] == agg["null"]["deltas"]
+
+
+def test_placebo_runs_are_kept_for_a_retry_after_grading_failed(lab: Lab) -> None:
+    lab.edit.scale("L1.mlp.down", factor=4.0)
+    first = lab.compare("hidden", null=2).data["settle"][0]["null_runs"]
+    retry = lab.compare("hidden", null=2).data["settle"][0]["null_runs"]
+    assert [r["rel"] for r in retry["runs"]] == [r["rel"] for r in first["runs"]]
+    assert all(r["run"]["cached"] for r in retry["runs"])  # not run again
+
+
+def test_a_kept_band_of_nans_is_no_band(lab: Lab) -> None:
+    lab.edit.scale("L1.mlp.down", factor=4.0)
+    first = lab.compare("hidden")
+    rel = first.data["settle"][0]["null_rel"]
+    poisoned = {"suite": "hidden", "reference": "x", "deltas": [math.nan, math.nan], "kl": 0.002}
+    lab.store.write_file(rel, json.dumps(poisoned).encode())  # as 0.3.1 kept it
+    entry = lab.compare("hidden").data["settle"][0]
+    assert entry["null"] is None
+    toy = lab._suite_for(lab._suites()["toy"], "small", None)  # graded in the lab
+    lab.store.write_file(
+        lab._null_rel(toy, lab.tree_key(lab._parent_state()[0])), json.dumps(poisoned).encode()
+    )
+    out = lab.compare("toy", size="small")
+    assert "null" not in out.data["compare"]
+    assert "no null band yet" in out.summary
+
+
+def test_a_band_with_null_deltas_does_not_break_grading(lab: Lab, tmp_path: Path) -> None:
+    labels = _hidden_labels(lab)
+    lab.edit.scale("L1.mlp.down", factor=4.0)
+    out = lab.compare("hidden")
+    out.data["settle"][0]["null"] = {
+        "suite": "hidden",
+        "reference": "x",
+        "deltas": [None, None],  # NaN as the lab server sends it
+        "kl": 0.002,
+        "tensors": [],
+    }
+    settled = _grade_as_control_plane(lab, tmp_path, out, labels)
+    assert settled["ok"]
+    assert "null" not in settled["data"]["compare"]
+    band = runner.NullBand.from_dict({"suite": "s", "reference": "k", "deltas": [None], "kl": None})
+    assert not band.finite
+    assert runner.load_band(json.dumps(band.to_dict())) is None
+
+
+def test_a_null_band_that_could_not_be_graded_is_refused_before_any_placebo(lab: Lab) -> None:
+    lab.edit.scale("L1.mlp.down", factor=4.0)
+    lab.context["labelled"] = []  # the control plane holds no labels for "hidden"
+    with pytest.raises(WspxError, match="holds no labels for hidden"):
+        lab.compare("hidden", null=2)
+    assert not lab.store.glob("nulls", "**/*.placebos.json")
+    lab.context["labelled"] = ["hidden"]
+    assert lab.compare("hidden", null=1).data["settle"][0]["null_runs"]
+    assert lab.store.glob("nulls", "**/*.placebos.json")  # the check above can see one

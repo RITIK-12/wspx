@@ -101,6 +101,16 @@ class ToolResult:
         return self.budgeted()
 
 
+@dataclass
+class NullRuns:
+    """A null band, or the placebo runs the control plane grades into one (their checks
+    are graded outside the lab, so the lab cannot score them)."""
+
+    band: runner.NullBand | None = None
+    pending: dict[str, Any] | None = None
+    note: str = ""
+
+
 class Lab:
     def __init__(
         self,
@@ -1663,12 +1673,18 @@ class Lab:
                 ref_state = self._state_for(vs)
             if ref_state is not None:
                 reference = self._run(s, ref_state)
-            band = self._null_band(s, ref_state, null) if null and ref_state is not None else None
+            nulls = (
+                self._null_band(s, ref_state, null)
+                if null and ref_state is not None
+                else NullRuns()
+            )
             if s.heldout:
                 self.heldout_queries += 1
-            lines.append(runner.summary(current, vs=reference, vs_label=label, null=band))
+            lines.append(runner.summary(current, vs=reference, vs_label=label, null=nulls.band))
+            if nulls.note:
+                lines.append(f"  {nulls.note}")
             data.append(runner.driver_view(current) if caller != "ui" else current.__dict__)
-            settle.append(self._settle_entry(s, current, reference, label, band, "test"))
+            settle.append(self._settle_entry(s, current, reference, label, nulls, "test"))
         self._save()
         out: dict[str, Any] = {"runs": data}
         if any(e["pending"] for e in settle):
@@ -1699,12 +1715,14 @@ class Lab:
         else:
             state_b, label = self._state_for(b), b
         run_a, run_b = self._run(s, state_a), self._run(s, state_b)
-        band = self._null_band(s, state_b, null) if null else self._cached_band(s, state_b)
+        nulls = (
+            self._null_band(s, state_b, null) if null else NullRuns(self._cached_band(s, state_b))
+        )
         if s.heldout:
             self.heldout_queries += 1
         self._save()
         out: dict[str, Any] = {}
-        entry = self._settle_entry(s, run_a, run_b, label, band, "compare")
+        entry = self._settle_entry(s, run_a, run_b, label, nulls, "compare")
         if entry["pending"]:
             out["settle"] = [entry]
             return ToolResult(
@@ -1712,9 +1730,10 @@ class Lab:
                 "plane fills in the comparison",
                 out,
             )
-        agg = runner.compare(run_a, run_b, null=band)
+        agg = runner.compare(run_a, run_b, null=nulls.band)
         out["compare"] = agg
-        return ToolResult(runner.render_compare(agg, a or "working tree", label), out)
+        text = runner.render_compare(agg, a or "working tree", label)
+        return ToolResult(text + (f"\n  {nulls.note}" if nulls.note else ""), out)
 
     def _settle_entry(
         self,
@@ -1722,21 +1741,28 @@ class Lab:
         current: runner.RunResult,
         reference: runner.RunResult | None,
         label: str | None,
-        band: runner.NullBand | None,
+        nulls: NullRuns,
         mode: str,
     ) -> dict[str, Any]:
-        """What the control plane needs to grade a run's deferred checks and redo the answer."""
+        """What the control plane needs to grade a run's deferred checks and redo the answer:
+        the runs, the band or the placebo runs to grade into one, and where a band is kept."""
+        placebo_pending = sum(
+            int(r["run"].get("pending") or 0) for r in (nulls.pending or {}).get("runs", [])
+        )
+        band = nulls.band
         return {
             "mode": mode,
             "suite": suite.name,
             "labels": suite.labels,
-            "pending": current.pending + (reference.pending if reference else 0),
+            "pending": current.pending + (reference.pending if reference else 0) + placebo_pending,
             "rel": self._run_rel(suite, current.tree),
             "run": current.__dict__,
             "vs": reference.__dict__ if reference is not None else None,
             "vs_rel": self._run_rel(suite, reference.tree) if reference is not None else None,
             "vs_label": label,
-            "null": band.to_dict() if band is not None else None,
+            "null": band.to_dict() if band is not None and band.finite else None,
+            "null_runs": nulls.pending,
+            "null_rel": self._null_rel(suite, reference.tree) if reference is not None else None,
         }
 
     def _suite_for(self, s: Suite, size: str | int | None, samples: int | None) -> Suite:
@@ -1786,20 +1812,26 @@ class Lab:
         return f"nulls/{key}/{suite.name}/{suite.hash}-{suite.seed}{engine}.json"
 
     def _cached_band(self, suite: Suite, ref: TreeState) -> runner.NullBand | None:
-        raw = self.store.read_file(self._null_rel(suite, self.tree_key(ref)))
-        return runner.NullBand.from_dict(json.loads(raw)) if raw else None
+        """The band kept for ``ref``; one that is not finite (kept before 0.3.2, from
+        placebo runs graded outside the lab) is no band."""
+        return runner.load_band(self.store.read_file(self._null_rel(suite, self.tree_key(ref))))
 
-    def _null_band(self, suite: Suite, ref: TreeState, n: int) -> runner.NullBand:
+    def _null_band(self, suite: Suite, ref: TreeState, n: int) -> NullRuns:
         """``n`` placebo edits on ``ref``: random directions on the tensors the working tree
         changes (the final norm when it changes none), each scaled to the working tree's
-        canary KL from ``ref``, and how far each moves the suite's score from ``ref``'s."""
+        canary KL from ``ref``, and how far each moves the suite's score from ``ref``'s.
+
+        When the suite's checks are graded outside the lab (external labels, a judge), the
+        placebo runs go to the control plane, which grades them, builds the band and keeps
+        it where this lab reads it."""
         n = int(n)
         if n < 1:
             raise WspxError("null takes the number of placebo edits, at least 1")
         key = self.tree_key(ref)
         cached = self._cached_band(suite, ref)
         if cached is not None and len(cached.deltas) >= n:
-            return cached
+            return NullRuns(cached)
+        self._band_possible(suite)
         current = self.tree.state
         tensors = sorted(
             t
@@ -1808,18 +1840,79 @@ class Lab:
         ) or list(self.ir.semantics.final_norm[:1])
         if not tensors:
             raise WspxError("a null band needs tensors to place edits on: stage an edit first")
-        target = max(self._canary_kl(ref, current), 1e-4)
         reference = self._run(suite, ref)
+        if not reference.pending and not any(
+            math.isfinite(float(c["score"])) for c in reference.checks
+        ):
+            raise WspxError(
+                f"null: {suite.name} gave no scores at the reference, so placebo edits have "
+                "nothing to move; no null band"
+            )
+        target = max(self._canary_kl(ref, current), 1e-4)
         deltas: list[float] = list(cached.deltas) if cached is not None else []
-        for i in range(len(deltas), n):
-            state = self._placebo_state(ref, tensors, target, seed=1000 + i)
-            placebo = self._run(suite, state)
-            deltas.append(float(runner.paired(placebo, reference).mean_delta))
+        states = self._placebo_states(suite, key, ref, tensors, target, range(len(deltas), n))
+        placebos = [self._run(suite, state) for state in states]
+        if reference.pending or any(p.pending for p in placebos):
+            return NullRuns(
+                pending={
+                    "reference": key,
+                    "kl": target,
+                    "tensors": tensors,
+                    "deltas": deltas,
+                    "rel": self._null_rel(suite, key),
+                    "runs": [
+                        {"run": p.__dict__, "rel": self._run_rel(suite, p.tree)} for p in placebos
+                    ],
+                }
+            )
+        deltas += [float(runner.paired(p, reference).mean_delta) for p in placebos]
         band = runner.NullBand(suite.name, key, deltas, target, tensors)
+        if not band.finite:
+            return NullRuns(note="no null band: the placebo runs gave no scores to pair")
         self.store.write_file(
             self._null_rel(suite, key), json.dumps(band.to_dict(), sort_keys=True).encode()
         )
-        return band
+        return NullRuns(band)
+
+    def _band_possible(self, suite: Suite) -> None:
+        """Refuse a null band that could not be graded, before any placebo runs: the
+        control plane says which suites it holds labels for."""
+        held = self.context.get("labelled")
+        if suite.labels == "external" and held is not None and suite.name not in held:
+            raise WspxError(
+                f"null: the control plane holds no labels for {suite.name}, so placebo runs "
+                f"could not be graded; `wspx evals labels set {suite.name} <labels.jsonl>` first"
+            )
+
+    def _placebo_states(
+        self,
+        suite: Suite,
+        key: str,
+        ref: TreeState,
+        tensors: list[str],
+        kl: float,
+        seeds: range,
+    ) -> list[TreeState]:
+        """The placebo edits for ``seeds``, kept beside the band: the KL search is not
+        bit-for-bit repeatable, and the same edits again are the same runs (cached by their
+        tree), so a retry after grading failed does not run them again."""
+        rel = self._null_rel(suite, key).removesuffix(".json") + ".placebos.json"
+        raw = self.store.read_file(rel)
+        kept: dict[str, Any] = json.loads(raw) if raw else {}
+        same = kept.get("tensors") == tensors and 0.7 <= float(kept.get("kl") or 0) / kl <= 1.4
+        states: dict[str, Any] = dict(kept.get("states") or {}) if same else {}
+        out = []
+        for i in seeds:
+            if str(i) in states:
+                out.append(TreeState.from_dict(states[str(i)]))
+                continue
+            state = self._placebo_state(ref, tensors, kl, seed=1000 + i)
+            states[str(i)] = state.to_dict()
+            out.append(state)
+        if states != (kept.get("states") if same else None):
+            body = {"tensors": tensors, "kl": kl if not same else kept["kl"], "states": states}
+            self.store.write_file(rel, json.dumps(body, sort_keys=True).encode())
+        return out
 
     def _canary_logits(self, state: TreeState) -> torch.Tensor:
         ids, mask = self._canary()

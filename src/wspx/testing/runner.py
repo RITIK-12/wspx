@@ -342,6 +342,12 @@ class NullBand:
     def high(self) -> float:
         return max(self.deltas) if self.deltas else math.nan
 
+    @property
+    def finite(self) -> bool:
+        """Every placebo moved the score by a number. Seen live: placebo runs whose checks
+        were graded outside the lab scored NaN, and a band of NaNs was kept and sent."""
+        return bool(self.deltas) and all(math.isfinite(d) for d in self.deltas)
+
     def contains(self, delta: float) -> bool:
         return self.low <= delta <= self.high
 
@@ -350,13 +356,31 @@ class NullBand:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NullBand:
+        """JSON carries NaN as null; it reads back as NaN."""
         return cls(
             data["suite"],
             data["reference"],
-            [float(d) for d in data["deltas"]],
-            float(data["kl"]),
+            [_number(d) for d in data["deltas"]],
+            _number(data.get("kl")),
             list(data.get("tensors", [])),
         )
+
+
+def _number(value: Any) -> float:
+    return math.nan if value is None else float(value)
+
+
+def load_band(raw: bytes | str | dict[str, Any] | None) -> NullBand | None:
+    """A kept band, or ``None`` when there is none or it is not finite (one kept before
+    0.3.2 could hold NaNs; it reads as no band)."""
+    if raw is None:
+        return None
+    try:
+        data = raw if isinstance(raw, dict) else json.loads(raw)
+        band = NullBand.from_dict(data)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return band if band.finite else None
 
 
 def compare(
@@ -377,7 +401,7 @@ def compare(
     }
     if not math.isnan(p.balanced_delta):
         out["balanced"] = {"delta": p.balanced_delta, "ci": [p.balanced_low, p.balanced_high]}
-    if null is not None:
+    if null is not None and null.finite:
         out["null"] = null.to_dict()
         out["outside_null"] = not null.contains(p.mean_delta)
     return out
@@ -399,9 +423,9 @@ def render_compare(agg: dict[str, Any], a: str, b: str) -> str:
         )
     for g, r in list(agg.get("categories", {}).items())[:12]:
         lines.append(f"  {g}: {r['there']}→{r['here']}/{r['n']} (+{r['fixed']} −{r['broken']})")
-    null = agg.get("null")
-    if null:
-        lines.append(null_line(NullBand.from_dict(null), agg["delta"]))
+    band = load_band(agg.get("null"))
+    if band is not None:
+        lines.append(null_line(band, agg["delta"]))
     else:
         lines.append("  no null band yet for these weights (compare null=3 runs one)")
     return "\n".join(lines)
@@ -493,9 +517,9 @@ def summary(
         cats = _category_line(p, label)
         if cats:
             lines.append(cats)
-        if null is not None:
+        if null is not None and null.finite:
             lines.append(null_line(null, p.mean_delta))
-    elif null is not None:
+    elif null is not None and null.finite:
         lines.append(null_line(null))
     if result.split == "heldout":
         lines.append("  (held-out: per-item results are visible in the UI only)")
