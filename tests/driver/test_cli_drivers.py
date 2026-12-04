@@ -316,3 +316,86 @@ def test_a_stop_command_ends_a_cli_run(tmp_path: Path) -> None:
     result = d.run()
     assert result.status == "stopped"
     assert time.time() - started < 8
+
+
+GEMINI_LINES = [
+    {"type": "init", "session_id": "G1", "model": "gemini-3-pro"},
+    {"type": "message", "role": "assistant", "content": "Edited L5; measuring next."},
+    {
+        "type": "result",
+        "status": "success",
+        "stats": {
+            "models": {
+                "gemini-3-pro": {
+                    "total_tokens": 120,
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cached": 30,
+                }
+            }
+        },
+    },
+]
+
+
+def test_gemini_cli_reports_its_output_tokens_and_errors() -> None:
+    """Seen live: Gemini CLI says output_tokens (output was recorded as 0), and its error
+    events were dropped, which hid a failure."""
+    g = GeminiStream("gemini-3-pro")
+    lines = [
+        {"type": "error", "severity": "error", "message": "429 quota exceeded"},
+        *GEMINI_LINES,
+    ]
+    events = [e for line in lines for e in g.feed(line)]
+    assert events[0]["type"] == "error"
+    assert events[0]["error"] == "429 quota exceeded"
+    usage = events[-1]["usage"]
+    assert (usage["input"], usage["output"], usage["cache_read"]) == (70, 20, 30)
+    failed = g.feed({"type": "result", "status": "error", "error": {"message": "API down"}})
+    assert failed[-1] == {
+        "type": "error",
+        "turn": g.turns,
+        "provider": "gemini-cli",
+        "severity": "error",
+        "error": "API down",
+    }
+
+
+def test_gemini_cli_starts_a_new_conversation_instead_of_resuming(tmp_path: Path) -> None:
+    """Seen live: Gemini CLI 0.71 saves no session headless, so `--resume` always failed."""
+    from wspx.driver import cli
+
+    old = cli.WRAP_UP_S
+    cli.WRAP_UP_S = 0
+    try:
+        d, _events, state = driver(
+            tmp_path,
+            GEMINI_LINES,
+            kind="gemini-cli",
+            model="gemini-3-pro",
+            deadline=time.time() + 3.0,
+            sleep=0.4,
+        )
+        d.run()
+    finally:
+        cli.WRAP_UP_S = old
+    calls = [json.loads(c) for c in (tmp_path / "fake_cli.py.args").read_text().splitlines()]
+    assert len(calls) >= 2
+    assert all("--resume" not in c for c in calls)
+    again = calls[1][calls[1].index("-p") + 1]
+    assert "new conversation" in again
+    assert "the task" in again
+    assert "Edited L5; measuring next." in again
+    assert "of wall-clock time are left" in again
+    assert state["last_text"] == "Edited L5; measuring next."
+
+
+def test_a_restarted_gemini_cli_run_is_told_where_it_was(tmp_path: Path) -> None:
+    d, _events, state = driver(tmp_path, GEMINI_LINES, kind="gemini-cli", model="gemini-3-pro")
+    state.update({"cli_session": "G0", "turns": 3, "last_text": "Committed the fix."})
+    d.run()
+    first = json.loads((tmp_path / "fake_cli.py.args").read_text().splitlines()[0])
+    prompt = first[first.index("-p") + 1]
+    assert "--resume" not in first
+    assert "Your process was restarted." in prompt
+    assert "Committed the fix." in prompt

@@ -315,28 +315,57 @@ class GeminiStream(_Base):
                     }
                 ]
             )
+        if kind == "error":  # the CLI's warnings and errors: in the trace, not dropped
+            return [self._error(ev)]
         if kind == "result":
             self.result = ev
             stats = ev.get("stats") or {}
             usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}
-            for name, m in (stats.get("models") or {}).items():
+            models = stats.get("models") or {}
+            for name, m in models.items():
                 self.models.add(str(name))
-                tokens = m.get("tokens") or m
-                cached = int(tokens.get("cached", 0) or 0)
-                usage["input"] += max(
-                    0, int(tokens.get("prompt", tokens.get("input", 0)) or 0) - cached
-                )
-                usage["output"] += int(tokens.get("candidates", tokens.get("output", 0)) or 0)
-                usage["cache_read"] += cached
-                usage["reasoning"] += int(tokens.get("thoughts", 0) or 0)
-            if not stats.get("models"):
-                usage["input"] = int(stats.get("input_tokens", 0) or 0)
-                usage["output"] = int(stats.get("output_tokens", 0) or 0)
-            return self._flush(usage=usage, stop=str(ev.get("status") or "end_turn"))
+                for key, value in _gemini_tokens(m.get("tokens") or m).items():
+                    usage[key] += value
+            if not models:
+                usage.update(_gemini_tokens(stats))
+            out = self._flush(usage=usage, stop=str(ev.get("status") or "end_turn"))
+            if ev.get("error"):
+                out.append(self._error(ev))
+            return out
         return []
+
+    def _error(self, ev: dict[str, Any]) -> dict[str, Any]:
+        err = ev.get("error")
+        message = ev.get("message") or (err.get("message") if isinstance(err, dict) else err)
+        return {
+            "type": "error",
+            "turn": self.turns,
+            "provider": self.provider,
+            "severity": str(ev.get("severity") or "error"),
+            "error": str(message or ev)[:4000],
+        }
 
     def close(self) -> list[dict[str, Any]]:
         return self._flush()
+
+
+def _gemini_tokens(tokens: dict[str, Any]) -> dict[str, int]:
+    """Gemini CLI's token counts (``input_tokens``/``output_tokens``; older releases
+    ``prompt``/``candidates``), with cached input apart from new input."""
+
+    def first(*names: str) -> int:
+        for n in names:
+            if tokens.get(n) is not None:
+                return int(tokens[n] or 0)
+        return 0
+
+    cached = first("cached", "cached_tokens", "cache_read")
+    return {
+        "input": max(0, first("input_tokens", "prompt", "input") - cached),
+        "output": first("output_tokens", "candidates", "output"),
+        "cache_read": cached,
+        "reasoning": first("thoughts", "thoughts_tokens", "reasoning_tokens"),
+    }
 
 
 STREAMS = {"claude-code": ClaudeStream, "codex": CodexStream, "gemini-cli": GeminiStream}

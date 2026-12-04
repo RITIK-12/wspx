@@ -11,7 +11,8 @@ so wspx runs the CLI itself, in the driver container on Modal (never on the user
   key never enters the container;
 - **time**: a deadline (``continue --hours``) after which the CLI is stopped;
 - **keep going**: when the agent ends its turn before the deadline, it is resumed in the same
-  CLI session and told how much time is left;
+  CLI session and told how much time is left (Gemini CLI keeps no session in headless mode:
+  it starts a new conversation, told the task, its last message and where its work is);
 - **model guard**: the CLI is stopped if it answers with another model than the one asked
   for (Claude Code switches models when a safeguard flags a turn, unless told not to);
 - **trace**: the CLI's event stream becomes the same turn events the built-in loop sends
@@ -35,7 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from wspx.driver.loop import Hooks, RunResult
+from wspx.driver.loop import KEEP_GOING, MAX_RESUMES, WRAP_UP_S, Hooks, RunResult
+from wspx.driver.loop import hm as _hm
 from wspx.driver.streams import STREAMS
 from wspx.errors import WspxError
 
@@ -51,10 +53,10 @@ NPM_PACKAGES = {
 COMMANDS = {"claude-code": "claude", "codex": "codex", "gemini-cli": "gemini"}
 CALL_TIMEOUT_S = 8 * 3600
 """A wspx call (an eval, a long probe) may block this long."""
-MAX_RESUMES = 200
 FAILURES_MAX = 4
-WRAP_UP_S = 10 * 60
-"""With this little time left the agent is not resumed again: its last turn was its report."""
+RESUMABLE = ("claude-code", "codex")
+"""CLIs that keep a headless session to resume (Gemini CLI 0.71 saves none: ``--resume``
+finds nothing)."""
 GEMINI_BUILTINS = (
     "run_shell_command",
     "write_file",
@@ -72,9 +74,17 @@ GEMINI_BUILTINS = (
 )
 """Gemini CLI's own tools, all left out (``tools.core`` is set empty as well)."""
 
-KEEP_GOING = """You ended your turn, but the session is not over: {left} of wall-clock time are left.
-Keep working (edit, measure, learn) until less than {wrap} minutes are left, then write your
-final report. If your last idea failed, take what it taught you and try the next one."""
+FRESH = """You are picking this task up in a new conversation: this CLI keeps no conversation
+between runs, so your earlier work is not shown above. It is all in the session: staged
+edits, commits, evals and traces (`vcs status`, `vcs log`, `test`); look there first.
+
+The task:
+
+{task}
+
+Your last message, at the end of your previous run:
+
+{last}"""
 
 CONTINUED = """This session continues an earlier run in the same session: its commits, evals and
 traces are all here (vcs log, test). The earlier run's final report:
@@ -356,8 +366,7 @@ tool_timeout_sec = {CALL_TIMEOUT_S}
             "--allowed-mcp-server-names",
             "wspx",
         ]
-        if resume and self.cli_session:
-            argv += ["--resume", self.cli_session]
+        del resume  # Gemini CLI saves no session headless; it is started afresh (``_fresh``)
         return argv
 
     # ------------------------------------------------------------------ running
@@ -380,14 +389,24 @@ tool_timeout_sec = {CALL_TIMEOUT_S}
         prompt = c.task or "Begin."
         if c.previous_report:
             prompt += "\n\n" + CONTINUED.format(report=c.previous_report)
-        resume = bool(self.cli_session)
+        restarted = bool(state)
+        resume = restarted and bool(self.cli_session) and c.kind in RESUMABLE
         if resume:
             prompt = "Your process was restarted; carry on where you were."
+        elif restarted:
+            self.stream.turns = int(state.get("turns") or 0)
+            prompt = self._fresh(["Your process was restarted."], str(state.get("last_text") or ""))
         failures = resumes = 0
         try:
             while True:
                 code = self._once(prompt, resume=resume)
-                self.hooks.save_state({"cli_session": self.cli_session, "turns": self.stream.turns})
+                self.hooks.save_state(
+                    {
+                        "cli_session": self.cli_session,
+                        "turns": self.stream.turns,
+                        "last_text": self.stream.last_text[:20_000],
+                    }
+                )
                 if self.stop_reason:
                     break
                 if code != 0:
@@ -420,8 +439,11 @@ tool_timeout_sec = {CALL_TIMEOUT_S}
                 self.injected.clear()
                 if left is not None:
                     notes.insert(0, KEEP_GOING.format(left=_hm(left), wrap=WRAP_UP_S // 60))
-                prompt = "\n\n".join(notes) or "Carry on."
-                resume = True
+                if c.kind in RESUMABLE:
+                    prompt = "\n\n".join(notes) or "Carry on."
+                    resume = True
+                else:
+                    prompt = self._fresh(notes)
         finally:
             for event in self.stream.close():
                 self.hooks.event(event)
@@ -437,6 +459,16 @@ tool_timeout_sec = {CALL_TIMEOUT_S}
             }
         )
         return RunResult(self.status, self.stream.turns, reason, self.stream.last_text)  # type: ignore[arg-type]
+
+    def _fresh(self, notes: list[str], last: str | None = None) -> str:
+        """The prompt that starts a new conversation on the same task (a CLI that keeps no
+        session): the task, the agent's last message, where its work is, and the notes."""
+        c = self.config
+        last = self.stream.last_text if last is None else last
+        parts = [FRESH.format(task=c.task or "(none given)", last=last or "(none)")]
+        if c.previous_report:
+            parts.append(CONTINUED.format(report=c.previous_report))
+        return "\n\n".join([*parts, *notes])
 
     def _once(self, prompt: str, *, resume: bool) -> int:
         argv = self._argv(prompt, resume=resume)
@@ -539,11 +571,6 @@ def _same_model(seen: str, wanted: str) -> bool:
     """A CLI may report a dated or prefixed id for the model asked for."""
     a, b = seen.lower().removeprefix("models/"), wanted.lower().removeprefix("models/")
     return a == b or a.startswith(b + "-") or a.startswith(b + "@")
-
-
-def _hm(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
 
 
 def _private(path: Path, text: str) -> None:
