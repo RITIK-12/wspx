@@ -5,10 +5,10 @@ build-backend = "hatchling.build"
 [project]
 name = "wspx"
 dynamic = ["version"]
-description = "Grep, edit, check, test and version-control model weights. A sandboxed harness for AI agents."
+description = "An agentic harness for weight space programming."
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Ritik Bompilwar" }]
 requires-python = ">=3.11"
 keywords = [

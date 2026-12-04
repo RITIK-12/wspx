@@ -1,10 +1,11 @@
 # wspx
 
-Grep, edit, check, test and version-control model weights.
+An agentic harness for weight space programming.
 
 wspx gives an AI agent (or you) the tools to change a model's weights the way it
 changes code: search them, make targeted edits, check each edit, run tests
-against the base, and commit or revert. It runs in your own
+against the base, and commit or revert. The agent can be Claude, GPT or Gemini,
+through their APIs or their own CLIs. It runs in your own
 [Modal](https://modal.com) account with your own provider keys.
 
 ## Install
@@ -19,7 +20,7 @@ Once per machine and account:
 
 ```bash
 wspx login                  # link your Modal account
-wspx keys set anthropic     # or openai, google, hf
+wspx keys set anthropic     # or openai, gemini, hf
 wspx deploy
 ```
 
@@ -101,23 +102,36 @@ named by its parameter name. Slices pick units (`L19.mlp.down_proj[:, 8812]`,
 names and globs work too. Results come back as handles (`@r1`, `dir:loop`,
 `p_8f2a91c0`) that later commands accept.
 
-## Claude Code, Codex and Gemini CLI
+## Drivers
 
-A driver can be an agent CLI, run headless on Modal with wspx's tools only:
-`claude-code:<model>`, `codex:<model>` or `gemini-cli:<model>`
-(`wspx new --driver claude-code:claude-opus-5-5 --hours 2 "…"`). Its requests go
-through wspx's gateway, so your limits apply; it is resumed while time is left,
-stopped if it answers with another model, and its messages, reasoning and token
-use are the session's leader trace.
+The agent that works in a session is its driver, set with `--driver` or in
+`wspx.toml`:
+
+| Driver | Runs |
+|---|---|
+| `anthropic:<model>` | Claude, through the Messages API |
+| `openai:<model>` | GPT, through the Responses API |
+| `google:<model>` | Gemini, through the Gemini API |
+| `hf-router:<repo>` | an open model, through Hugging Face Inference Providers |
+| `claude-code:<model>` | Claude Code, headless on Modal |
+| `codex:<model>` | Codex CLI, headless on Modal |
+| `gemini-cli:<model>` | Gemini CLI, headless on Modal |
+
+An agent CLI gets wspx's tools only, is resumed while time is left
+(`wspx new --driver gemini-cli:gemini-3-pro --hours 2 "…"`), and is stopped if it
+answers with another model. Every driver's requests go through wspx's gateway,
+so your limits apply, and its messages, reasoning and token use are the
+session's leader trace.
 
 To drive a session from an agent on your own machine instead:
 
 ```bash
-wspx connect claude         # or: wspx connect codex
+wspx connect claude         # or: wspx connect codex, wspx connect gemini
 ```
 
 Adds the wspx MCP server, the wspx skill, and hooks that record the agent's
-steps in the session trace.
+steps in the session trace. For Gemini CLI it writes `.gemini/settings.json`
+and a wspx section in `GEMINI.md`; only calls to wspx's tools reach the trace.
 
 ## Python
 
@@ -338,4 +352,17 @@ cd ui && npm install && npm run build
 
 ## License
 
-Apache-2.0
+Apache-2.0, copyright 2026 Ritik Bompilwar. See `LICENSE` and `NOTICE`.
+
+## Citation
+
+If you use wspx in your research, please cite it as:
+
+```bibtex
+@misc{bompilwar2026wspx,
+  author = {Ritik Bompilwar},
+  title = {wspx: An Agentic Harness for Weight Space Programming},
+  year = {2026},
+  url = {https://github.com/RITIK-12/wspx},
+}
+```
