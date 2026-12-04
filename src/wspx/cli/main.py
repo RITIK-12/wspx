@@ -116,7 +116,9 @@ def login() -> None:
     raise typer.Exit(subprocess.call([sys.executable, "-m", "modal", "token", "new"]))
 
 
-PROVIDERS = "anthropic, openai, google or hf"
+PROVIDERS = "anthropic, openai, google (or gemini) or hf"
+ALIASES = {"gemini": "google"}
+"""Other names a provider's key goes by."""
 SPEND_CAPS = {
     "anthropic": "https://platform.claude.com/settings/limits",
     "openai": "https://platform.openai.com/settings/organization/limits",
@@ -143,6 +145,7 @@ def keys_set(provider: Annotated[str, typer.Argument(help=PROVIDERS)]) -> None:
 
     from wspx.cloud.deploy import set_key
 
+    provider = ALIASES.get(provider, provider)
     if provider.startswith("mcp:"):  # a remote MCP server's token, for the control plane
         from wspx.cloud.deploy import set_mcp_token
 
@@ -170,6 +173,7 @@ def keys_rm(provider: Annotated[str, typer.Argument(help=PROVIDERS)]) -> None:
 
     from wspx.cloud.deploy import remove_key
 
+    provider = ALIASES.get(provider, provider)
     try:
         if provider.startswith("mcp:"):
             from wspx.cloud.deploy import remove_mcp_token
@@ -620,26 +624,22 @@ def open_ui(session: Session = None) -> None:
 
 @app.command()
 def connect(
-    client: Annotated[str, typer.Argument(help="claude or codex")], session: Session = None
+    client: Annotated[str, typer.Argument(help="claude, codex or gemini")], session: Session = None
 ) -> None:
-    """Point a local Claude Code or Codex at the hosted MCP endpoint, with hooks and the skill."""
+    """Point a local Claude Code, Codex or Gemini CLI at the hosted MCP endpoint, with hooks
+    and the skill."""
     from wspx.cli import connect as conn
 
+    clients = {"claude": conn.claude, "codex": conn.codex, "gemini": conn.gemini}
+    if client not in clients:
+        raise typer.BadParameter("connect claude, codex or gemini")
     cfg = cli_config.require(cli_config.load())
     sid = _session(session)
     try:
-        done = (
-            (conn.claude if client == "claude" else conn.codex)(
-                cfg.url, cfg.token, sid, project=Path.cwd()
-            )
-            if client in ("claude", "codex")
-            else None
-        )
+        done = clients[client](cfg.url, cfg.token, sid, project=Path.cwd())
     except WspxError as exc:
         _fail(exc)
         return
-    if done is None:
-        raise typer.BadParameter("connect claude or codex")
     for line in done:
         typer.echo(f"✓ {line}")
 
@@ -1456,6 +1456,26 @@ def hook_codex() -> None:
         if cfg.url and cfg.token:
             Control(cfg.url, cfg.token).ingest(
                 "codex", payload, cfg.current(_project_root()) or None
+            )
+    except (WspxError, json.JSONDecodeError):
+        pass  # a hook must never break the agent; the call log stays authoritative
+
+
+@hook_app.command("gemini-cli")
+def hook_gemini_cli() -> None:
+    """Forward a Gemini CLI hook payload (stdin) to the wspx trace: the prompt, the answer
+    and wspx's tool calls. Calls to its other tools stay on this machine."""
+    from wspx.driver.streams import tool_name
+
+    cfg = cli_config.load()
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        tool = str(payload.get("tool_name") or "")
+        if tool and tool_name(tool) == tool:  # not one of wspx's tools
+            return
+        if cfg.url and cfg.token:
+            Control(cfg.url, cfg.token).ingest(
+                "gemini-cli", payload, cfg.current(_project_root()) or None
             )
     except (WspxError, json.JSONDecodeError):
         pass  # a hook must never break the agent; the call log stays authoritative

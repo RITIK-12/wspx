@@ -163,6 +163,24 @@ def test_a_local_agents_hooks_become_turns_and_messages() -> None:
     assert [e["turn"] for e in read] == [5]  # the transcript's message, not the bare event
 
 
+def test_a_local_gemini_clis_hooks_become_turns_and_messages() -> None:
+    """Gemini CLI names the same moments BeforeAgent, BeforeTool and AfterAgent."""
+    asked = hook_events("gemini-cli", {"hook_event_name": "BeforeAgent", "prompt": "go"}, 1)
+    assert asked == [{"type": "command", "kind": "inject", "text": "go"}]
+    pre = hook_events(
+        "gemini-cli",
+        {"hook_event_name": "BeforeTool", "tool_name": "mcp_wspx_arch", "tool_input": {}},
+        2,
+    )
+    assert pre[0]["tool_calls"][0]["name"] == "arch"
+    assert pre[0]["provider"] == "gemini-cli"
+    done = hook_events(
+        "gemini-cli", {"hook_event_name": "AfterAgent", "prompt_response": "Edited L5."}, 3
+    )
+    assert done[0]["text"] == "Edited L5."
+    assert hook_events("gemini-cli", {"hook_event_name": "AfterTool", "tool_name": "x"}, 4) == []
+
+
 def fake_cli(tmp_path: Path, lines: list[dict[str, Any]], *, sleep: float = 0.0) -> list[str]:
     """A stand-in CLI: prints the given stream, after ``sleep`` seconds, and logs its args."""
     tmp_path.mkdir(parents=True, exist_ok=True)

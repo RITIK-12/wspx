@@ -347,3 +347,65 @@ def test_sessions_export_writes_the_whole_record(
     assert "L3.mlp.down[:, 7]" in md  # the tool's result
     assert "SYSTEM" in md
     assert json.loads((folder / "session.json").read_text())["usage"]["groups"][0]["n"] == 1
+
+
+def test_connect_gemini_configures_the_project_without_secrets(tmp_path: Path) -> None:
+    import json
+
+    from wspx.cli import connect as conn
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / ".gemini").mkdir()
+    (project / ".gemini" / "settings.json").write_text('{"ui": {"theme": "dark"}}')
+    for _ in range(2):  # connecting again changes nothing
+        conn.gemini("https://x.modal.run", "secret-token", "s_1", project=project)
+    settings = json.loads((project / ".gemini" / "settings.json").read_text())
+    assert settings["ui"] == {"theme": "dark"}  # the user's own settings stay
+    server = settings["mcpServers"]["wspx"]
+    assert server["command"] == "wspx"
+    assert server["args"] == ["mcp"]
+    assert server["env"] == {"WSPX_SESSION": "s_1"}
+    assert "secret-token" not in (project / ".gemini" / "settings.json").read_text()
+    for event in ("BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent"):
+        hooks = [h for e in settings["hooks"][event] for h in e["hooks"]]
+        assert [h["command"] for h in hooks] == ["wspx hook gemini-cli"]
+    assert (project / ".gemini" / "skills" / "wspx" / "SKILL.md").is_file()
+    assert (project / "GEMINI.md").read_text().count("## wspx") == 1
+
+
+def test_the_gemini_hook_forwards_only_wspx_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    class Recording:
+        def __init__(self, *_: Any) -> None:
+            pass
+
+        def ingest(self, client: str, payload: dict[str, Any], sid: Any) -> None:
+            sent.append((client, payload))
+
+    monkeypatch.setenv("WSPX_URL", "https://x.modal.run")
+    monkeypatch.setenv("WSPX_TOKEN", "t")
+    monkeypatch.setattr(main, "Control", Recording)
+    for payload in (
+        {"hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "tool_input": {}},
+        {"hook_event_name": "BeforeTool", "tool_name": "mcp_wspx_grep", "tool_input": {}},
+        {"hook_event_name": "AfterAgent", "prompt_response": "done"},
+    ):
+        result = runner.invoke(main.app, ["hook", "gemini-cli"], input=json.dumps(payload))
+        assert result.exit_code == 0, result.output
+        assert result.output == ""  # Gemini CLI reads a hook's stdout
+    assert [p.get("tool_name") for _, p in sent] == ["mcp_wspx_grep", None]
+    assert {c for c, _ in sent} == {"gemini-cli"}
+
+
+def test_keys_take_gemini_as_googles_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    stored: list[str] = []
+    from wspx.cloud import deploy
+
+    monkeypatch.setattr(deploy, "set_key", lambda provider, value: stored.append(provider))
+    result = runner.invoke(main.app, ["keys", "set", "gemini"], input="k\n")
+    assert result.exit_code == 0, result.output
+    assert stored == ["google"]

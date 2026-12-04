@@ -342,11 +342,22 @@ class GeminiStream(_Base):
 STREAMS = {"claude-code": ClaudeStream, "codex": CodexStream, "gemini-cli": GeminiStream}
 
 
+GEMINI_EVENTS = {
+    "BeforeAgent": "UserPromptSubmit",
+    "BeforeTool": "PreToolUse",
+    "AfterAgent": "Stop",
+}
+
+
 def hook_events(client: str, payload: dict[str, Any], turn: int) -> list[dict[str, Any]]:
-    """A ``wspx connect`` hook payload (Claude Code or Codex) as trace events: the user's
-    prompt as a message, the agent's messages (``wspx hook`` attaches them from the
-    transcript) and its tool calls as turns. ``turn`` numbers the first of them."""
+    """A ``wspx connect`` hook payload (Claude Code, Codex or Gemini CLI) as trace events:
+    the user's prompt as a message, the agent's messages (``wspx hook`` attaches them from
+    the transcript) and its tool calls as turns. ``turn`` numbers the first of them."""
     event = str(payload.get("hook_event_name") or payload.get("event") or "")
+    if event in GEMINI_EVENTS:  # Gemini CLI's names for the same moments
+        event = GEMINI_EVENTS[event]
+        if event == "Stop" and payload.get("prompt_response"):
+            payload = {**payload, "last_assistant_message": payload["prompt_response"]}
     out: list[dict[str, Any]] = []
     if event in ("UserPromptSubmit", "user_prompt_submit") and payload.get("prompt"):
         out.append({"type": "command", "kind": "inject", "text": str(payload["prompt"])})
