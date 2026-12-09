@@ -1,5 +1,7 @@
 # wspx
 
+[![PyPI](https://img.shields.io/pypi/v/wspx)](https://pypi.org/project/wspx/)
+
 An agentic harness for weight space programming.
 
 wspx gives an AI agent (or you) the tools to change a model's weights the way it
@@ -9,6 +11,8 @@ through their APIs or their own CLIs. It runs in your own
 [Modal](https://modal.com) account with your own provider keys.
 
 ## Install
+
+From [PyPI](https://pypi.org/project/wspx/):
 
 ```bash
 pip install wspx
