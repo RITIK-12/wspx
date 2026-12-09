@@ -12,13 +12,21 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Ritik Bompilwar" }]
 requires-python = ">=3.11"
 keywords = [
-    "llm",
+    "weight-space-programming",
     "model-editing",
+    "weight-editing",
     "interpretability",
+    "mechanistic-interpretability",
+    "activation-steering",
+    "llm",
+    "llm-agents",
     "agents",
+    "llm-evaluation",
     "mcp",
     "pytorch",
     "transformers",
+    "vllm",
+    "modal",
     "version-control",
 ]
 classifiers = [
@@ -87,6 +95,8 @@ wspx = "wspx.cli.main:app"
 Homepage = "https://github.com/RITIK-12/wspx"
 Source = "https://github.com/RITIK-12/wspx"
 Issues = "https://github.com/RITIK-12/wspx/issues"
+Citation = "https://github.com/RITIK-12/wspx/blob/main/CITATION.cff"
+Blog = "https://ritik.io/blog/wspx/"
 
 [project.entry-points."wspx.ops"]
 ablate = "wspx.lab.ops.builtin:ablate"
@@ -109,7 +119,7 @@ dev = [
 path = "src/wspx/_version.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/LICENSE", "/README.md"]
+include = ["/src", "/tests", "/LICENSE", "/README.md", "/CITATION.cff"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wspx"]

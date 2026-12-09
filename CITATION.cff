@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use wspx in your research, please cite it as below."
+type: software
+title: "wspx: An Agentic Harness for Weight Space Programming"
+abstract: "An agentic harness for weight-space programming: search, edit and version-control the weights of all modern models served on vLLM."
+authors:
+  - given-names: Ritik
+    family-names: Bompilwar
+repository-code: "https://github.com/RITIK-12/wspx"
+url: "https://ritik.io/blog/wspx/"
+repository-artifact: "https://pypi.org/project/wspx/"
+license: Apache-2.0
+version: 0.3.3
+date-released: "2026-12-04"
+keywords:
+  - weight-space programming
+  - model editing
+  - weight editing
+  - mechanistic interpretability
+  - interpretability
+  - activation steering
+  - large language models
+  - LLM agents
+  - AI agents
+  - agentic harness
+  - LLM evaluation
+  - version control for model weights
+  - PyTorch
+  - transformers
+  - vLLM
+  - Model Context Protocol
+  - Modal
