@@ -134,23 +134,80 @@ SPEND_CAPS = {
 def _reload_keys() -> str:
     """Make a running deployment pick up changed keys; says what happened."""
     cfg = cli_config.load()
+    local = cfg.use == "local"
     if not (cfg.url and cfg.token):
-        return "it is used once you run `wspx deploy`"
+        return "it is used once you run " + ("`wspx up`" if local else "`wspx deploy`")
     try:
         reloaded = Control(cfg.url, cfg.token).reload_keys()
     except WspxError:
+        if local:
+            return "wspx is not running here; it is used when you next run `wspx up`"
         return "the deployment did not answer; it takes effect on the next `wspx deploy`"
     return "active now" if reloaded else "it takes effect when the gateway restarts"
 
 
+LOCAL_NAMES = {"hf": "hf-router"}
+"""The local keychain's name for a provider, where it differs."""
+
+
+def _local_target() -> bool:
+    return cli_config.load().use == "local"
+
+
+def _keys_set_local(provider: str, url: str | None) -> None:
+    from wspx import local_keys
+
+    try:
+        if provider.startswith("compat:"):
+            name = provider.split(":", 1)[1]
+            key = typer.prompt(
+                f"{name} key (Enter for none)", default="", hide_input=True, show_default=False
+            )
+            where = local_keys.set_compat(name, url, key.strip() or None)
+            typer.echo(
+                f"saved the endpoint {name} at {where}; drive with "
+                f"openai-compatible:{name}#<model>; {_reload_keys()}"
+            )
+            return
+        if provider.startswith("mcp:"):
+            raise WspxError("MCP servers' tokens are kept by the cloud deployment only")
+        value = typer.prompt(f"{provider} key", hide_input=True).strip()
+        if not value:
+            raise WspxError("the key is empty")
+        local_keys.set_key(LOCAL_NAMES.get(provider, provider), value)
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(f"stored the {provider} key in this machine's keychain; {_reload_keys()}")
+
+
 @keys_app.command("set")
-def keys_set(provider: Annotated[str, typer.Argument(help=PROVIDERS)]) -> None:
-    """Store a provider key once; every session and project uses it."""
+def keys_set(
+    provider: Annotated[
+        str, typer.Argument(help=PROVIDERS + "; locally also compat:<name> for an open model")
+    ],
+    url: Annotated[
+        str | None,
+        typer.Option(
+            "--url",
+            help="compat:<name>'s endpoint (default: the preset for ollama, lmstudio, "
+            "llamacpp, vllm or sglang)",
+        ),
+    ] = None,
+) -> None:
+    """Store a provider key once; every session and project uses it: in your Modal account,
+    or after `wspx use local` (or `wspx up`) in this machine's keychain."""
+    provider = ALIASES.get(provider, provider)
+    if _local_target():
+        _keys_set_local(provider, url)
+        return
+    if provider.startswith("compat:"):
+        _fail(WspxError("compat:<name> endpoints are for local mode: `wspx use local` first"))
+        return
     from modal.exception import Error as ModalError
 
     from wspx.cloud.deploy import set_key
 
-    provider = ALIASES.get(provider, provider)
     if provider.startswith("mcp:"):  # a remote MCP server's token, for the control plane
         from wspx.cloud.deploy import set_mcp_token
 
@@ -174,11 +231,27 @@ def keys_set(provider: Annotated[str, typer.Argument(help=PROVIDERS)]) -> None:
 @keys_app.command("rm")
 def keys_rm(provider: Annotated[str, typer.Argument(help=PROVIDERS)]) -> None:
     """Remove a provider key."""
+    provider = ALIASES.get(provider, provider)
+    if _local_target():
+        from wspx import local_keys
+
+        try:
+            if provider.startswith("compat:"):
+                gone = local_keys.remove_compat(provider.split(":", 1)[1])
+            else:
+                gone = local_keys.remove_key(LOCAL_NAMES.get(provider, provider))
+        except WspxError as exc:
+            _fail(exc)
+            return
+        if gone:
+            typer.echo(f"removed the {provider} key; {_reload_keys()}")
+        else:
+            typer.echo(f"no {provider} key is stored on this machine")
+        return
     from modal.exception import Error as ModalError
 
     from wspx.cloud.deploy import remove_key
 
-    provider = ALIASES.get(provider, provider)
     try:
         if provider.startswith("mcp:"):
             from wspx.cloud.deploy import remove_mcp_token
@@ -194,11 +267,20 @@ def keys_rm(provider: Annotated[str, typer.Argument(help=PROVIDERS)]) -> None:
 @keys_app.command("list")
 def keys_list() -> None:
     """Which keys are set and whether each works (checked with a free API call)."""
+    local = _local_target()
     try:
         keys = _control().keys()
     except WspxError as exc:
-        _fail(exc)
-        return
+        if not local:
+            _fail(exc)
+            return
+        from wspx import local_keys
+
+        stored = local_keys.keys()
+        keys = {
+            p: {"set": p in stored, "ok": None, "detail": "wspx is not running"}
+            for p in local_keys.PROVIDERS
+        }
     names = {"hf-router": "hf"}
     for provider, state in keys.items():
         if not state.get("set"):
@@ -210,6 +292,11 @@ def keys_list() -> None:
         else:
             status = f"rejected ({state.get('detail', '')})"
         typer.echo(f"{names.get(provider, provider):<10} {status}")
+    if local:
+        from wspx import local_keys
+
+        for name, (where, key) in sorted(local_keys.compat().items()):
+            typer.echo(f"compat:{name}  {where}" + ("  (with a key)" if key else ""))
 
 
 @app.command()
@@ -238,9 +325,7 @@ def deploy(
         _fail(WspxError(f"deploy failed: {type(exc).__name__}: {exc}"))
         return
     cfg = cli_config.load()
-    cfg.url = result.control_url
-    if result.api_token:
-        cfg.token = result.api_token
+    cli_config.set_cloud(cfg, result.control_url, result.api_token or None)
     path = cli_config.save(cfg)
     typer.echo(f"deployed: {result.control_url}\nconfig saved to {path}")
     if not cfg.token:
@@ -1307,24 +1392,64 @@ def engines_install(
         typer.echo(f"  {build.describe()}")
     if not yes and not typer.confirm("Download and install?", default=True):
         raise typer.Exit(1)
+    if _install_builds(todo):
+        raise typer.Exit(1)
+
+
+def _install_builds(todo: list[Any]) -> list[str]:
+    """Install each build; the folders of those that failed (said on stderr)."""
+    from wspx import engines
+
     failed = []
     for build in todo:
         try:
             result = engines.install(build, log=typer.echo)
         except WspxError as exc:
-            _fail(exc)
-            return
+            typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+            failed.append(build.folder)
+            continue
         typer.echo(result.describe())
         if not result.verified:
             failed.append(build.folder)
     if failed:
         typer.secho(
-            f"{', '.join(failed)} failed its check: transformers generates instead; "
+            f"{', '.join(failed)} failed: transformers generates instead; "
             "`wspx engines install --repair` tries again",
             fg=typer.colors.RED,
             err=True,
         )
-        raise typer.Exit(1)
+    return failed
+
+
+def _engine_step(yes: bool) -> None:
+    """`wspx up`'s engine check: install what fits this machine and is missing, asking first
+    (without a terminal to ask on, it says how and goes on)."""
+    from wspx import engines
+
+    machine = engines.detect()
+    choice = engines.choose(machine)
+    if not choice.builds:
+        typer.echo(f"engine: transformers and Diffusers ({machine.describe()})")
+        for note in choice.notes:
+            typer.echo(f"  note: {note}")
+        return
+    todo = [b for b in choice.builds if not engines.find_python(b.engine)]
+    if not todo:
+        typer.echo("engine: " + ", ".join(b.folder for b in choice.builds) + " (installed)")
+        return
+    total = sum(b.approx_gb for b in todo)
+    wanted = ", ".join(b.describe() for b in todo)
+    if not yes:
+        if not sys.stdin.isatty():
+            typer.echo(
+                f"engine: {wanted} fits this machine and is not installed; transformers "
+                "generates until `wspx engines install`"
+            )
+            return
+        if not typer.confirm(f"Install {wanted}, about {total:g} GB?", default=True):
+            typer.echo("engine: transformers generates until `wspx engines install`")
+            return
+    _install_builds(todo)
 
 
 @engines_app.command("remove")
@@ -1338,6 +1463,25 @@ def engines_remove(name: Annotated[str, typer.Argument(help="e.g. vllm-cuda")]) 
         _fail(exc)
 
 
+def _doctor_endpoints() -> None:
+    """Whether each local open-model endpoint (`wspx keys set compat:<name>`) answers, and
+    with which models."""
+    import httpx
+
+    from wspx import local_keys
+
+    for name, (where, key) in sorted(local_keys.compat().items()):
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        try:
+            r = httpx.get(where.rstrip("/") + "/models", headers=headers, timeout=3)
+            r.raise_for_status()
+            ids = [str(m.get("id")) for m in r.json().get("data", []) if isinstance(m, dict)]
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            typer.echo(f"compat:{name}: {where} did not answer ({type(exc).__name__})")
+            continue
+        typer.echo(f"compat:{name}: {where}, serving {', '.join(ids) or 'no models'}")
+
+
 @app.command()
 def doctor() -> None:
     """Which limits are set, what is running, and where each provider's own caps live."""
@@ -1347,14 +1491,21 @@ def doctor() -> None:
         found = engines.find_python(name)
         typer.echo(f"{name}: {found or 'not installed here (`wspx engines install`)'}")
     cfg = cli_config.load()
-    modal_ok = (Path.home() / ".modal.toml").exists()
-    typer.echo(f"modal token: {'found' if modal_ok else 'missing (run `wspx login`)'}")
-    typer.echo(f"deployment: {cfg.url or 'none (run `wspx deploy`)'}")
+    if cfg.use == "local":
+        typer.echo(f"using: this machine, {cfg.url or 'not started (run `wspx up`)'}")
+        _doctor_endpoints()
+    else:
+        modal_ok = (Path.home() / ".modal.toml").exists()
+        typer.echo(f"modal token: {'found' if modal_ok else 'missing (run `wspx login`)'}")
+        typer.echo(f"deployment: {cfg.url or 'none (run `wspx deploy`)'}")
     if not cfg.url:
         return
     try:
         data = _control().doctor()
     except WspxError as exc:
+        if cfg.use == "local":
+            typer.echo("wspx is not running here (`wspx up`)")
+            return
         _fail(exc)
         return
     limits = data["limits"]
@@ -1452,47 +1603,123 @@ def clone(
 # ---------------------------------------------------------------------- local serving and adapters
 
 
-@app.command()
-def serve(
-    store: Annotated[
-        Path | None, typer.Option("--store", help="default: the platform's data folder")
-    ] = None,
-    port: Annotated[int, typer.Option("--port")] = 8765,
-    gateway_port: Annotated[
-        int | None, typer.Option("--gateway-port", help="default: the port after --port")
-    ] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="WSPX_TOKEN")] = None,
+StoreOpt = Annotated[
+    Path | None, typer.Option("--store", help="default: the platform's data folder")
+]
+PortOpt = Annotated[int, typer.Option("--port")]
+GatewayPortOpt = Annotated[
+    int | None, typer.Option("--gateway-port", help="default: the port after --port")
+]
+TokenOpt = Annotated[str | None, typer.Option("--token", envvar="WSPX_TOKEN")]
+AllowRunOpt = Annotated[
+    bool,
+    typer.Option(
+        "--allow-run",
+        help="Let drivers use `run` and sessions bring project tools: code that runs on "
+        "this machine.",
+    ),
+]
+
+
+def _run_local(
+    store: Path | None,
+    port: int,
+    gateway_port: int | None,
+    token: str | None,
+    *,
+    allow_run: bool,
+    open_ui: bool,
 ) -> None:
-    """Run the control plane and the gateway locally, with in-process labs (needs the lab
-    extra). Provider keys come from the environment (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...)."""
     import secrets
 
-    import uvicorn
-
     from wspx.control.app import create_app
-    from wspx.control.backend import LocalBackend
-    from wspx.control.local import HOST, local_stack, serve_in_thread
+    from wspx.control.backend import ProcessBackend
+    from wspx.control.local import local_stack, serve, serve_in_thread
     from wspx.gateway.app import create_app as create_gateway
     from wspx.paths import local_store
 
     store = store or local_store()
     token = token or "wspx_" + secrets.token_urlsafe(18)
     gateway_port = gateway_port or port + 1
-    settings, gateway = local_stack(store, port=port, token=token, gateway_port=gateway_port)
+    settings, gateway = local_stack(
+        store, port=port, token=token, gateway_port=gateway_port, allow_run=allow_run
+    )
     try:
         serve_in_thread(create_gateway(gateway), gateway_port, name="gateway")
     except WspxError as exc:
         _fail(exc)
         return
-    keys = ", ".join(sorted(gateway.keys)) or "none (set ANTHROPIC_API_KEY and the like)"
+    held = [*sorted(gateway.keys), *(f"compat:{n}" for n in sorted(gateway.compat))]
+    keys = ", ".join(held) or "none (`wspx keys set anthropic`, or ANTHROPIC_API_KEY and the like)"
     typer.echo(f"wspx gateway on {settings.gateway_url} (provider keys: {keys})")
     cfg = cli_config.load()
-    cfg.url, cfg.token = settings.public_url, token
+    cli_config.set_local(cfg, settings.public_url, token)
     cli_config.save(cfg)
     typer.echo(f"wspx control plane on {settings.public_url} (token saved to {cli_config.path()})")
-    uvicorn.run(
-        create_app(settings, LocalBackend(store)), host=HOST, port=port, log_level="warning"
-    )
+    typer.echo(f"store: {store}")
+    if not allow_run:
+        typer.echo("drivers cannot use `run` or project tools here (--allow-run allows them)")
+    ui = f"{settings.public_url}/#token={token}"
+
+    def ready() -> None:
+        typer.echo(f"UI: {settings.public_url} (`wspx open`); stop with Ctrl-C")
+        if open_ui:
+            webbrowser.open(ui)
+
+    serve(create_app(settings, ProcessBackend(store)), port, on_ready=ready)
+
+
+@app.command()
+def up(
+    store: StoreOpt = None,
+    port: PortOpt = 8765,
+    gateway_port: GatewayPortOpt = None,
+    token: TokenOpt = None,
+    allow_run: AllowRunOpt = False,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Install the engine without asking.")
+    ] = False,
+    engine_check: Annotated[
+        bool, typer.Option("--engine-check/--no-engine-check", help="Check the engine first.")
+    ] = True,
+    browser: Annotated[
+        bool, typer.Option("--browser/--no-browser", help="Open the UI once it is up.")
+    ] = True,
+) -> None:
+    """Run wspx on this machine: install the vLLM build that fits it if missing (asking
+    first), start the control plane and the gateway, and open the UI. Keys come from this
+    machine's keychain (`wspx keys set`) and the environment."""
+    if engine_check:
+        _engine_step(yes)
+    _run_local(store, port, gateway_port, token, allow_run=allow_run, open_ui=browser)
+
+
+@app.command()
+def serve(
+    store: StoreOpt = None,
+    port: PortOpt = 8765,
+    gateway_port: GatewayPortOpt = None,
+    token: TokenOpt = None,
+    allow_run: AllowRunOpt = False,
+) -> None:
+    """Run the control plane and the gateway locally, each session's lab in its own process
+    (needs the lab extra): `wspx up` without the engine check or the browser."""
+    _run_local(store, port, gateway_port, token, allow_run=allow_run, open_ui=False)
+
+
+@app.command("use")
+def use_target(target: Annotated[str, typer.Argument(help="local or cloud")]) -> None:
+    """Choose the control plane the CLI talks to: this machine's (`wspx up`) or the cloud
+    deployment (`wspx deploy`)."""
+    cfg = cli_config.load()
+    try:
+        cli_config.use(cfg, target)
+    except WspxError as exc:
+        _fail(exc)
+        return
+    cli_config.save(cfg)
+    how = "`wspx up`" if target == "local" else "`wspx deploy`"
+    typer.echo(f"using {target}: {cfg.url or f'nothing recorded yet; run {how}'}")
 
 
 @app.command()

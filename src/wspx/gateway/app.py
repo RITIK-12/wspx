@@ -114,6 +114,8 @@ class GatewayConfig:
     allow_server_tools: bool = False
     """Off by default: a driver gets wspx's tools only, never the provider's web search,
     web fetch, code execution or MCP connectors (which would reach outside the harness)."""
+    reload: Callable[[], None] | None = None
+    """Reloads ``keys`` and ``compat`` in place (a local gateway: ``wspx keys set``)."""
 
     @classmethod
     def from_env(cls) -> GatewayConfig:
@@ -503,7 +505,11 @@ def create_app(config: GatewayConfig) -> Starlette:
         return {"keys": dict(zip(KEY_CHECKS, results, strict=True))}
 
     async def recycle(_request: Request) -> Any:
-        """Load changed keys: on Modal, retire this container so the next call starts fresh."""
+        """Load changed keys: locally, read them again; on Modal, retire this container so
+        the next call starts fresh."""
+        if config.reload is not None:
+            config.reload()
+            return {"recycled": True}
         import modal
 
         if modal.is_local():

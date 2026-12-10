@@ -74,8 +74,13 @@ class SessionManager:
         control_url: str = "",
         gateway_url: str = "",
         private: Path | None = None,
+        deny_tools: tuple[str, ...] = (),
+        allow_project_tools: bool = True,
     ) -> None:
         self.store = store
+        self.deny_tools = tuple(deny_tools)
+        """Turned off for every session's driver, whatever the session asks."""
+        self.allow_project_tools = allow_project_tools
         self.private = Path(private) if private is not None else Path(store.root) / ".private"
         """The control plane's own folder: no lab mounts it."""
         self.grading = Grading(self.private, gateway_url=gateway_url, secret=secret)
@@ -166,6 +171,11 @@ class SessionManager:
         if self.halted:
             raise WspxError("wspx is halted; `wspx resume` first")
         project_tools(tools or [])  # names are checked before anything is created
+        if tools and not self.allow_project_tools:
+            raise WspxError(
+                "project tools run code on this machine, which is off here; "
+                "start wspx with --allow-run to allow them"
+            )
         check_engine_gpu(engine, gpu)
         if snapshot is not None and not self.store.objects.has(snapshot):
             raise WspxError(f"project snapshot {snapshot[:12]} was not uploaded")
@@ -191,7 +201,7 @@ class SessionManager:
             snapshot=snapshot,
             created=time.time(),
             status="starting" if driver else "idle",
-            tools_deny=sorted(set(tools_deny or [])),
+            tools_deny=sorted(set(tools_deny or []) | set(self.deny_tools)),
             max_lab_s=max_lab_s,
             engine=engine,
             driver_images=driver_images,
@@ -606,7 +616,7 @@ class SessionManager:
         if source == "driver" and record.status == "stopped":
             # a driver call still in flight when the session was stopped must not wake the lab
             return {"summary": f"{sid} was stopped", "ok": False, "handles": [], "data": {}}
-        if source == "driver" and name in record.tools_deny:
+        if source == "driver" and (name in record.tools_deny or name in self.deny_tools):
             denied_id = call_id or "c_" + secrets.token_hex(5)
             refusal: dict[str, Any] = {
                 "summary": f"{name} is turned off for this session",
@@ -1142,7 +1152,11 @@ class SessionManager:
     def extra_tools(self, record: SessionRecord) -> dict[str, Extra]:
         """The project's tools and the allowed tools of its remote MCP servers (listed once
         per session; a server that cannot be reached offers nothing, and the trace says so)."""
-        found = {t.name: t for t in project_tools(record.extra.get("project_tools") or [])}
+        found = (
+            {t.name: t for t in project_tools(record.extra.get("project_tools") or [])}
+            if self.allow_project_tools
+            else {}
+        )
         servers = record.extra.get("mcp") or []
         if servers:
             if "mcp_tools" not in record.extra:

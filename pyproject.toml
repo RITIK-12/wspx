@@ -85,8 +85,10 @@ lab = [
     "transformers>=5.24",
     "uvicorn>=0.54",
 ]
+# Local mode keeps provider keys in the OS keychain (`wspx keys set` after `wspx up`).
+local = ["keyring>=25"]
 peft = ["peft>=0.22"]
-all = ["wspx[control,driver,gateway,lab,peft]"]
+all = ["wspx[control,driver,gateway,lab,local,peft]"]
 
 [project.scripts]
 wspx = "wspx.cli.main:app"

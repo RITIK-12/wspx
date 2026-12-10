@@ -32,6 +32,21 @@ Keys are stored as secrets in your Modal account and shared by every project
 and session. `wspx keys list` shows which are set and checks that each works;
 `wspx keys rm <provider>` removes one.
 
+Or on your own machine (Linux, macOS or Windows):
+
+```bash
+pip install "wspx[all]"
+wspx up                     # installs the vLLM build that fits this machine (asking first), opens the UI
+wspx keys set anthropic     # kept in this machine's keychain
+```
+
+`wspx up` runs the control plane, the gateway and each session's lab on this
+machine. `wspx engines list` shows the vLLM build that fits it (CUDA, ROCm, the
+CPU build or vLLM-Metal on Apple silicon) and `wspx engines install` installs
+it; elsewhere transformers generates. Locally, drivers cannot use `run` or
+project tools unless you start with `--allow-run`. `wspx use local` and
+`wspx use cloud` switch the CLI between the two.
+
 ## Projects
 
 A project is a directory with a `wspx.toml`. Sessions started inside it take
@@ -117,6 +132,7 @@ The agent that works in a session is its driver, set with `--driver` or in
 | `openai:<model>` | GPT, through the Responses API |
 | `google:<model>` | Gemini, through the Gemini API |
 | `hf-router:<repo>` | an open model, through Hugging Face Inference Providers |
+| `openai-compatible:<name>#<model>` | an open model on your own server: `wspx keys set compat:ollama` (or `lmstudio`, `llamacpp`, `vllm`, `sglang`, any name with `--url`) |
 | `claude-code:<model>` | Claude Code, headless on Modal |
 | `codex:<model>` | Codex CLI, headless on Modal |
 | `gemini-cli:<model>` | Gemini CLI, headless on Modal |
@@ -285,6 +301,7 @@ gpu = "L4"
 grace = "15m"               # keep the lab warm this long after the session goes idle
 max_gpu_time = "2h"         # then the session's agent and lab stop
 engine = "auto"             # vLLM serves wherever it can (edits reach it live); "hf" or "vllm" to pick
+device = "auto"             # where the lab computes: cuda, mps (Apple GPUs) or cpu
 cpu = 8                     # cores for the lab (default 4 with a GPU)
 memory = 65536              # MiB
 packages = ["scikit-learn==1.8.0"]   # built into the lab image; the lab stays offline

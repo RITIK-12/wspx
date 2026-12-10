@@ -72,6 +72,11 @@ class ControlSettings:
     private_root: str = ""
     """The control plane's own folder (trace, labels, graded runs, the open model's full
     records), which no lab mounts. Default: a folder beside the store."""
+    deny_tools: tuple[str, ...] = ()
+    """Tools turned off for every session's driver (locally: ``run``, unless
+    ``--allow-run``)."""
+    allow_project_tools: bool = True
+    """Whether sessions may bring project tools (code that runs in the lab)."""
 
     @property
     def private(self) -> Path:
@@ -156,6 +161,8 @@ def create_app(
         control_url=settings.public_url,
         gateway_url=settings.gateway_url,
         private=private,
+        deny_tools=settings.deny_tools,
+        allow_project_tools=settings.allow_project_tools,
     )
 
     def bearer(request: Request) -> str | None:
