@@ -208,6 +208,34 @@ class _Expect:
             group=group,
         )
 
+    def judge_media(
+        self,
+        rendering: Any,
+        rubric: str,
+        *,
+        model: str | None = None,
+        group: str | None = None,
+    ) -> Check:
+        """An LLM judge looking at a render (``model.render(...)``): its contact sheet and
+        keyframes go to the judge with a description of the render, scored 0 to 1 against
+        ``rubric`` (passing at 0.5). The control plane asks it, as for :meth:`judge`."""
+        description = rendering.describe()
+        return Check(
+            False,
+            math.nan,
+            "judge",
+            rubric,
+            output=description,
+            deferred={
+                "kind": "judge",
+                "rubric": rubric,
+                "model": model,
+                "output": description,
+                "media": list(rendering.media()),
+            },
+            group=group,
+        )
+
     def graded(
         self,
         answers: str | list[str],

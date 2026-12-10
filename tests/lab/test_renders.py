@@ -161,3 +161,70 @@ class TestRender:
         )
         assert result.ok
         assert "attached: contact sheet, keyframes 0, 2, 4 and the video" in result.summary
+
+
+SUITE = """
+from wspx.testing import expect, suite
+
+
+@suite
+def looks(model):
+    for i, prompt in enumerate(["an anime cat", "a cat waves"]):
+        r = model.render(prompt, image="wtests/hidden.png", preset="tiny", seed=i)
+        yield expect.true(r.finite and r.frozen < 1.0, "moves", score=r.motion)
+        yield expect.judge_media(r, "Does it look like anime?")
+
+
+@suite
+def moves(model):
+    for i in range(2):
+        r = model.render("a cat", image="wtests/hidden.png", preset="tiny", seed=i)
+        yield expect.true(r.finite, "finite", score=r.motion)
+"""
+
+
+class TestMediaSuites:
+    def test_a_suite_renders_and_defers_its_judge(self, lab: Any) -> None:
+        from wspx.control.grading import Grading
+
+        (lab.workdir / "wtests" / "looks.py").write_text(SUITE)
+        result = lab.test("looks")
+        (entry,) = result.data["settle"]
+        judged = [c for c in entry["run"]["checks"] if c.get("deferred")]
+        assert len(judged) == 2
+        media = judged[0]["deferred"]["media"]
+        assert len(media) == 4  # the contact sheet and three keyframes
+        assert all(lab.store.objects.has(oid) for oid in media)
+        assert "rendered for the prompt 'an anime cat'" in judged[0]["deferred"]["output"]
+        assert lab.take_attachments() == []  # a suite's renders never reach the caller
+
+        seen: list[list[bytes]] = []
+        grading = Grading(lab.workdir / "private")
+
+        def ask(session: str, model: str, prompt: str, images: Any = None) -> str:
+            seen.append(list(images or []))
+            return '{"score": 0.75, "reason": "anime enough"}'
+
+        grading._ask = ask  # type: ignore[method-assign]
+        out = {"summary": result.summary, "ok": True, "data": result.data}
+        assert grading.settle("s", None, out, store=lab.store) == 1
+        assert len(seen) == 2
+        assert all(len(images) == 4 and images[0].startswith(b"\x89PNG") for images in seen)
+        assert "looks [dev] 4/4 passed" in out["summary"]  # the judge's 0.75 passes
+
+    def test_suites_pair_runs_and_size_a_null_band_by_the_denoiser(self, lab: Any) -> None:
+        (lab.workdir / "wtests" / "looks.py").write_text(SUITE)
+        lab.edit.scale("transformer_2:proj_out", factor=1.5)
+        result = lab.test("moves", vs="base", null=2)
+        assert "moves" in result.summary
+        assert "null band" in result.summary or "noise" in result.summary
+        gap = lab._canary_kl(lab._state_for("base"), lab.tree.state)
+        assert 0.0 < gap < 1.0
+
+    def test_language_models_have_no_render(self, tiny_lm: Any, tmp_path: Path) -> None:
+        from wspx.lab.evaluate import SuiteModel
+
+        lm = open_lab(tiny_lm, store=tmp_path / "store", example_inputs=torch.zeros(1, 4).long())
+        model = SuiteModel(lm.model, lm.ir, lm.text, lm.at_base)
+        with pytest.raises(ValueError, match="render is for diffusion models"):
+            model.render("a cat")

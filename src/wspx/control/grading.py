@@ -95,17 +95,27 @@ class Grading:
 
     # ------------------------------------------------------------------ judge
 
-    def judge_for(self, session: str, driver: str | None) -> grade.Judge:
-        def ask(rubric: str, output: str, model: str | None) -> tuple[float, str]:
+    def judge_for(self, session: str, driver: str | None, *, store: Any = None) -> grade.Judge:
+        """The judge for a session's checks. ``store`` holds the images a check shows it
+        (a render's contact sheet and keyframes)."""
+
+        def ask(
+            rubric: str, output: str, model: str | None, media: list[str] | None = None
+        ) -> tuple[float, str]:
             chosen = model or _judge_model(driver)
             key = hashlib.sha256(
-                json.dumps([chosen, rubric, output], ensure_ascii=False).encode()
+                json.dumps([chosen, rubric, output, *(media or [])], ensure_ascii=False).encode()
             ).hexdigest()
             cache = self.private / "judge" / f"{key}.json"
             if cache.is_file():
                 hit = json.loads(cache.read_text())
                 return float(hit["score"]), str(hit.get("reason", ""))
-            text = self._ask(session, chosen, grade.judge_prompt(rubric, output))
+            images: list[bytes] = []
+            if media:
+                if store is None:
+                    raise WspxError("a judge that looks at renders needs the store")
+                images = [store.objects.get(oid) for oid in media]
+            text = self._ask(session, chosen, grade.judge_prompt(rubric, output), images)
             score, reason = grade.parse_judgement(text)
             if not math.isnan(score):
                 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -114,19 +124,35 @@ class Grading:
 
         return ask
 
-    def _ask(self, session: str, model: str, prompt: str) -> str:
+    def _ask(self, session: str, model: str, prompt: str, images: list[bytes] | None = None) -> str:
+        """The judge's reply to ``prompt``, shown ``images`` (PNG) first."""
+        import base64
+
         if not self.gateway_url:
             raise WspxError("no gateway: an LLM judge needs one")
         token = mint(self.secret, session, scope="llm")
         post = self.post or httpx.post
+        encoded = [base64.b64encode(b).decode() for b in images or []]
         if model.startswith("claude"):
+            content: Any = prompt
+            if encoded:
+                content = [
+                    *(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": e},
+                        }
+                        for e in encoded
+                    ),
+                    {"type": "text", "text": prompt},
+                ]
             r = post(
                 f"{self.gateway_url}/v1/anthropic/v1/messages",
                 headers={"x-api-key": token, "anthropic-version": "2023-06-01"},
                 json={
                     "model": model,
                     "max_tokens": 400,
-                    "messages": [{"role": "user", "content": prompt}],
+                    "messages": [{"role": "user", "content": content}],
                 },
                 timeout=120,
             )
@@ -138,7 +164,20 @@ class Grading:
             r = post(
                 f"{self.gateway_url}/v1/google/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": token},
-                json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
+                json={
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                *(
+                                    {"inline_data": {"mime_type": "image/png", "data": e}}
+                                    for e in encoded
+                                ),
+                                {"text": prompt},
+                            ],
+                        }
+                    ]
+                },
                 timeout=120,
             )
             body = r.json()
@@ -149,7 +188,24 @@ class Grading:
         r = post(
             f"{self.gateway_url}/v1/openai/v1/responses",
             headers={"authorization": f"Bearer {token}"},
-            json={"model": model, "input": prompt, "max_output_tokens": 400},
+            json={
+                "model": model,
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            *(
+                                {"type": "input_image", "image_url": f"data:image/png;base64,{e}"}
+                                for e in encoded
+                            ),
+                            {"type": "input_text", "text": prompt},
+                        ],
+                    }
+                ]
+                if encoded
+                else prompt,
+                "max_output_tokens": 400,
+            },
             timeout=120,
         )
         body = r.json()
@@ -175,7 +231,7 @@ class Grading:
         entries = data.pop("settle", None)
         if not entries:
             return 0
-        judge = self.judge_for(session, driver)
+        judge = self.judge_for(session, driver, store=store)
         lines: list[str] = []
         views: list[dict[str, Any]] = []
         notes: list[str] = []

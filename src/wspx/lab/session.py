@@ -991,6 +991,30 @@ class Lab:
         """Render the working tree's weights (a diffusion model) at a preset with a fixed
         seed: the video (or image), a contact sheet and keyframes come back attached, and the
         render is kept, so the same weights, preset, seed and inputs render once."""
+        record, cached = self._render_record(
+            prompt,
+            image=image,
+            last_image=last_image,
+            negative=negative,
+            preset=preset,
+            seed=seed,
+        )
+        return self._render_result(record, cached)
+
+    def _render_record(
+        self,
+        prompt: str,
+        *,
+        image: str | None = None,
+        last_image: str | None = None,
+        negative: str = "",
+        preset: str = "loop",
+        seed: int | None = None,
+        suite: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """A render of the live weights, from the store when these weights, preset, seed and
+        inputs rendered before. ``suite``: a test suite's own render, whose images may live
+        in the suite's folder."""
         from wspx.lab import renders
 
         if self.pipe is None:
@@ -1005,7 +1029,7 @@ class Lab:
         p = self.config.render[preset]
         seed = p.seed if seed is None else int(seed)
         pictures = {
-            name: self._render_image(path)
+            name: self._render_image(path, suite=suite)
             for name, path in (("image", image), ("last_image", last_image))
             if path
         }
@@ -1037,17 +1061,18 @@ class Lab:
             )
             record = self._keep_render(renders.run(self.pipe, args, fps=p.fps), ident, key)
             self.store.write_file(rel, json.dumps(record, sort_keys=True).encode())
-        return self._render_result(record, cached)
+        return record, cached
 
-    def _render_image(self, path: str) -> tuple[bytes, Any]:
-        """An input image from the project (never from a hidden suite)."""
+    def _render_image(self, path: str | Path, *, suite: bool = False) -> tuple[bytes, Any]:
+        """An input image from the project (never from a hidden suite, unless the suite's
+        own code asks)."""
         from PIL import Image
 
         root = self.workdir.resolve()
         target = (self.workdir / path).resolve()
         if not target.is_relative_to(root):
             raise WspxError(f"{path}: render images come from the project")
-        for hidden in self.config.tests.paths:
+        for hidden in [] if suite else self.config.tests.paths:
             if target.is_relative_to((self.workdir / hidden).resolve()):
                 raise WspxError(f"{path}: test suites are hidden from tools")
         if not target.is_file():
@@ -2397,17 +2422,30 @@ class Lab:
             self.store.write_file(rel, json.dumps(body, sort_keys=True).encode())
         return out
 
-    def _canary_logits(self, state: TreeState) -> torch.Tensor:
+    def _canary_logits(self, state: TreeState) -> Any:
+        """The canary's logits; a diffusion model's denoiser predictions on its recorded
+        calls instead."""
+        if self.pipe is not None:
+            from wspx.lab import diffusion
+
+            pipeline: Any = self.model
+            with self.at_state(state):
+                return diffusion.canary(pipeline, None)[1]
         ids, mask = self._canary()
         with torch.no_grad(), self.at_state(state):
             return analysis.forward(self.model, self.ir, ids, mask).cpu()
 
-    def _canary_kl(
-        self, a: TreeState, b: TreeState, *, a_logits: torch.Tensor | None = None
-    ) -> float:
-        _, mask = self._canary()
+    def _canary_kl(self, a: TreeState, b: TreeState, *, a_logits: Any = None) -> float:
+        """How far ``b`` is from ``a`` on the canary: token KL, or on a diffusion model the
+        relative error of the denoisers' predictions (which grows with the change itself,
+        not its square)."""
         la = a_logits if a_logits is not None else self._canary_logits(a)
         lb = self._canary_logits(b)
+        if self.pipe is not None:
+            num = sum(float((lb[k] - la[k]).norm()) ** 2 for k in la)
+            den = sum(float(la[k].norm()) ** 2 for k in la)
+            return (num / den) ** 0.5 if den else 0.0
+        _, mask = self._canary()
         return token_kl(la, lb, mask.cpu())
 
     def _placebo_state(
@@ -2428,7 +2466,8 @@ class Lab:
                 continue
             if 0.7 * kl <= got <= 1.4 * kl:
                 break
-            rel *= math.sqrt(kl / got)  # the canary KL grows as the square of the change
+            # the canary KL grows as the square of the change; a denoiser's error, linearly
+            rel *= kl / got if self.pipe is not None else math.sqrt(kl / got)
         return state
 
     def _placebo_deltas(
@@ -2469,6 +2508,7 @@ class Lab:
                 self.at_base,
                 engine=self.engine,
                 completer=self.complete,
+                renderer=self._suite_render if self.pipe is not None else None,
             )
             result = runner.run_suite(suite, model, key)
             result.engine = self.engine.provenance()
@@ -2477,6 +2517,10 @@ class Lab:
             result.staged = len(self.staged) if working else 0
         self.store.write_file(rel, result.to_json())
         return result
+
+    def _suite_render(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        record, _ = self._render_record(prompt, suite=True, **kwargs)
+        return record
 
     def _data_unchanged(self, run: runner.RunResult) -> bool:
         for file, digest in run.data_hashes.items():

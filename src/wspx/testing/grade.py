@@ -101,8 +101,9 @@ def parse_judgement(text: str) -> tuple[float, str]:
     return math.nan, "the judge gave no score"
 
 
-Judge = Callable[[str, str, str | None], tuple[float, str]]
-"""(rubric, output, model) → (score, reason)."""
+Judge = Callable[..., tuple[float, str]]
+"""(rubric, output, model) → (score, reason); a check with ``media`` (object ids of
+images: a render's contact sheet and keyframes) passes them too, as ``media=``."""
 
 
 def pending(checks: list[dict[str, Any]]) -> int:
@@ -140,9 +141,9 @@ def resolve(
             if judge is None:
                 unsettled += 1
                 continue
-            score, reason = judge(
-                str(d.get("rubric", "")), str(d.get("output", "")), d.get("model")
-            )
+            media = [str(m) for m in d.get("media") or []]
+            args = (str(d.get("rubric", "")), str(d.get("output", "")), d.get("model"))
+            score, reason = judge(*args, media=media) if media else judge(*args)
             c["score"], c["passed"] = score, (not math.isnan(score)) and score >= 0.5
             if reason:
                 c["detail"] = f"{c.get('detail', '')} · judge: {reason}".strip(" ·")

@@ -40,6 +40,54 @@ class Generation:
         return self.watched[step][self.watch.index(token)]
 
 
+class Rendering:
+    """A render a suite asked for: its numbers, and the stored sheet, keyframes and video a
+    judge looks at (``expect.judge_media``)."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.record = record
+        self.prompt: str = record["prompt"]
+        self.seed: int = int(record["seed"])
+        self.preset: str = record["preset"]
+        self.frames: int = int(record["frames"])
+        self.size: tuple[int, int] = (int(record["size"][0]), int(record["size"][1]))
+        self.finite: bool = bool(record["finite"])
+        self.stats: dict[str, float] = dict(record.get("stats") or {})
+        """``motion`` (mean change between frames, 0-255), ``frozen`` (share of frame pairs
+        that barely change) and ``flicker`` (spread of the brightness change)."""
+
+    @property
+    def motion(self) -> float:
+        return float(self.stats.get("motion", 0.0))
+
+    @property
+    def frozen(self) -> float:
+        return float(self.stats.get("frozen", 0.0))
+
+    @property
+    def flicker(self) -> float:
+        return float(self.stats.get("flicker", 0.0))
+
+    def media(self) -> list[str]:
+        """Object ids a judge sees: the contact sheet and keyframes (or the image)."""
+        if "image" in self.record:
+            return [self.record["image"]["oid"]]
+        return [self.record["sheet"]["oid"], *(k["oid"] for k in self.record["keyframes"])]
+
+    def describe(self) -> str:
+        w, h = self.size
+        what = f"a {self.frames}-frame video" if self.frames > 1 else "an image"
+        text = f"{what} ({w}×{h}) rendered for the prompt {self.prompt!r}"
+        if self.frames > 1:
+            text += (
+                "; the first picture is a contact sheet of frames "
+                f"{', '.join(map(str, self.record['sheet']['frames']))}, then the first, middle "
+                f"and last frames; motion {self.motion:.2f} (0-255), frozen frame pairs "
+                f"{self.frozen:.0%}, flicker {self.flicker:.2f}"
+            )
+        return text + ("" if self.finite else "; it had NaN or inf values")
+
+
 class SuiteModel:
     """Passed to ``@suite`` functions. Everything runs on the live working tree."""
 
@@ -52,9 +100,12 @@ class SuiteModel:
         *,
         engine: Engine | None = None,
         completer: Callable[..., list[dict[str, Any]]] | None = None,
+        renderer: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._model = model
         self._completer = completer
+        self._renderer = renderer
+        """The lab's renders (a diffusion model), kept and cached as the ``render`` tool's."""
         """The lab's batch API (:meth:`wspx.lab.session.Lab.complete`), for benchmarks."""
         self._engine = engine or Engine(model)
         """Generation goes through the lab's engine; scoring (logits) runs on transformers."""
@@ -75,6 +126,31 @@ class SuiteModel:
             torch.randint(0, vocab, (16,), generator=gen).tolist()
             for _ in range(len(CANARY_PROMPTS))
         ]
+
+    def render(
+        self,
+        prompt: str,
+        *,
+        image: str | None = None,
+        last_image: str | None = None,
+        preset: str = "loop",
+        seed: int | None = None,
+        negative: str = "",
+    ) -> Rendering:
+        """A diffusion model's render of ``prompt`` on these weights, at a ``[render.<name>]``
+        preset with a fixed seed (give each item its own, and runs pair by it). Images are
+        paths in the project, the suite's own folder included."""
+        if self._renderer is None:
+            raise ValueError("render is for diffusion models; a language model generates")
+        record = self._renderer(
+            prompt,
+            image=str(image) if image is not None else None,
+            last_image=str(last_image) if last_image is not None else None,
+            preset=preset,
+            seed=seed,
+            negative=negative,
+        )
+        return Rendering(record)
 
     def generate(
         self, prompt: Prompt, *, max_tokens: int = 64, temperature: float = 0.0, seed: int = 0

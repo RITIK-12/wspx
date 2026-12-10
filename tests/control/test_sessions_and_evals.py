@@ -389,3 +389,53 @@ def test_a_trace_kept_in_the_store_moves_to_the_private_folder(tmp_path: Path) -
     assert moved == private / "trace.db"
     assert not (store / "trace.db").exists()
     assert TraceDB(moved).events("s_1")[0]["payload"]["status"] == "created"
+
+
+@pytest.mark.parametrize(
+    ("model", "where"),
+    [
+        ("claude-haiku-5-5", "anthropic"),
+        ("gemini-3-flash", "google"),
+        ("gpt-5-mini", "openai"),
+    ],
+)
+def test_a_judge_is_shown_a_renders_frames(tmp_path: Path, model: str, where: str) -> None:
+    import base64
+    import json as _json
+
+    from wspx.control.grading import Grading
+    from wspx.store import Store
+
+    store = Store(tmp_path / "store")
+    oid = store.objects.put(b"\x89PNG frame")
+    grading = Grading(tmp_path / "private", gateway_url="http://gw", secret="s" * 32)
+    sent: list[dict[str, Any]] = []
+
+    class Reply:
+        status_code = 200
+
+        def __init__(self, body: dict[str, Any]) -> None:
+            self.body = body
+
+        def json(self) -> dict[str, Any]:
+            return self.body
+
+    def post(url: str, **kw: Any) -> Reply:
+        sent.append({"url": url, "json": kw["json"]})
+        text = '{"score": 0.6, "reason": "ok"}'
+        if "anthropic" in url:
+            return Reply({"content": [{"type": "text", "text": text}]})
+        if "google" in url:
+            return Reply({"candidates": [{"content": {"parts": [{"text": text}]}}]})
+        return Reply({"output": [{"content": [{"type": "output_text", "text": text}]}]})
+
+    grading.post = post
+    judge = grading.judge_for("sess", None, store=store)
+    assert judge("is it anime?", "a render", model, media=[oid]) == (0.6, "ok")
+    (call,) = sent
+    assert where in call["url"]
+    body = _json.dumps(call["json"])
+    assert base64.b64encode(b"\x89PNG frame").decode() in body
+    assert "is it anime?" in body
+    assert judge("is it anime?", "a render", model, media=[oid]) == (0.6, "ok")
+    assert len(sent) == 1  # the same images and rubric are judged once
