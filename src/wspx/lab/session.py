@@ -527,8 +527,41 @@ class Lab:
         env = Environment(
             self.ir, self.params, token_id=self._token_or_id, direction=self.direction
         )
-        result = grep(env, expression, self.resolve(scope), axis=axis, keep=keep)
+        targets = self.resolve(scope)
+        if "prompt(" in expression and self.pipe is not None:
+            targets = self._prompt_readers(env, expression, targets)
+        result = grep(env, expression, targets, axis=axis, keep=keep)
         return self._register_hits(result, ("grep", _scope_label(scope)), name, top)
+
+    def _prompt_readers(
+        self, env: Environment, expression: str, targets: list[Target]
+    ) -> list[Target]:
+        """Give ``env`` what each layer reads from ``prompt("…")``'s phrases, and keep the
+        targets that read the prompt (cross-attention keys and values; self-attention and
+        other layers read the video, not the text)."""
+        from wspx.lab import diffusion_probes as dp
+
+        reader = dp.PromptReader(self.model)
+        params = list(dict.fromkeys(t.param for t in targets))
+        reading = set(params)
+        for phrase in dp.phrases_in(expression):
+            found = reader.states(phrase, params)
+            reading &= {p for p, v in found.items() if v is not None}
+        kept = [t for t in targets if t.param in reading]
+        if not kept:
+            raise GrepError(
+                "no tensor in the scope reads the prompt: prompt() ranks the rows of "
+                "cross-attention keys and values (e.g. *attn2.to_k, *attn2.to_v)"
+            )
+
+        def vector(phrase: str, target: Target) -> torch.Tensor:
+            found = reader.vector(phrase, target.param)
+            if found is None:
+                raise GrepError(f"{target.address} does not read the prompt")
+            return found
+
+        env.prompt = vector
+        return kept
 
     def activations(
         self,
@@ -537,8 +570,16 @@ class Lab:
         scope: str | None = None,
         top: int = DEFAULT_TOP,
         name: str | None = None,
+        render: dict[str, Any] | None = None,
     ) -> GrepHits:
-        """Rank the input features of matrices by mean |activation| on prompts (runs the model)."""
+        """Rank the input features of matrices by mean |activation| on prompts (runs the model).
+        A diffusion model runs at ``render`` (inputs, preset, seed, a window of steps)."""
+        if self.pipe is not None:
+            from wspx.lab import diffusion_tools
+
+            with self.io.using("activations"):
+                found = diffusion_tools.activations(self, self._prompts(prompts), scope, render)
+            return self._register_hits(found, ("fires-on", _scope_label(scope)), name, top)
         result = self._activation_grep(self._prompts(prompts), scope)
         return self._register_hits(result, ("fires-on", _scope_label(scope)), name, top)
 
@@ -1115,20 +1156,35 @@ class Lab:
         name: str,
         layer: int | str | None = None,
         position: str = "last",
+        render: dict[str, Any] | None = None,
     ) -> DirectionRef:
         if not re.fullmatch(r"[A-Za-z_][\w\-]*", name):
             raise WspxError(f"direction name {name!r}: letters, digits, _ and -")
-        d = analysis.contrast(
-            self.model,
-            self.ir,
-            self.probe,
-            self.text,
-            self._prompts(positive),
-            self._prompts(negative),
-            name=name,
-            layer=layer,
-            position=position,
-        )
+        writer_scope: str | None = None
+        if self.pipe is not None:  # a block's output, over the video's tokens and steps
+            from wspx.lab import diffusion_tools
+
+            with self.io.using("contrast"):
+                d, writer_scope = diffusion_tools.contrast(
+                    self,
+                    self._prompts(positive),
+                    self._prompts(negative),
+                    name=name,
+                    layer=layer,
+                    render=render,
+                )
+        else:
+            d = analysis.contrast(
+                self.model,
+                self.ir,
+                self.probe,
+                self.text,
+                self._prompts(positive),
+                self._prompts(negative),
+                name=name,
+                layer=layer,
+                position=position,
+            )
         self.directions[name] = d.vector.detach().float().cpu()
         entry = self.handles.register(
             HandleKind.DIRECTION,
@@ -1143,7 +1199,7 @@ class Lab:
         try:
             writers: GrepHits | str = self.grep(
                 ranking,
-                scope=_writer_scope(self.ir),
+                scope=writer_scope or _writer_scope(self.ir),
                 top=5,
                 name=f"{name}-writers",
                 keep=EXPERT_UNITS_KEPT,
@@ -1209,10 +1265,24 @@ class Lab:
         heads: list[int] | None = None,
         query: int = -1,
         top: int = 5,
+        token: str | None = None,
+        render: dict[str, Any] | None = None,
     ) -> ToolResult:
         """Each head's attention from one query position on one pass of a layer: the
-        strongest keys with their tokens, a sink's share, the entropy."""
+        strongest keys with their tokens, a sink's share, the entropy. A diffusion model:
+        the prompt tokens a block's cross-attention reads, where on the frames ``token`` is
+        read, and self-attention across frames, over the ``render``'s steps."""
         from wspx.lab import circuits
+
+        if self.pipe is not None:
+            from wspx.lab import diffusion_tools
+
+            with self.io.using("attention"):
+                text, data, files = diffusion_tools.attention(
+                    self, prompt, layer=layer, heads=heads, token=token, render=render, top=top
+                )
+            self._attach_files(files)
+            return ToolResult(text, data)
 
         with self.io.using("attention"), self.engine.probe_room():
             patterns = circuits.attention_pattern(
@@ -1250,10 +1320,28 @@ class Lab:
         positions: list[int] | None = None,
         token: str | None = None,
         top: int = 5,
+        render: dict[str, Any] | None = None,
     ) -> ToolResult:
         """Activation patching: ``prompt`` run with ``target``'s output replaced by
-        ``source``'s (another pass, or the same site on ``source_prompt``)."""
+        ``source``'s (another pass, or the same site on ``source_prompt``). A diffusion
+        model: on the ``render``'s steps, reporting the change in each step's prediction and
+        in the final video."""
         from wspx.lab import circuits
+
+        if self.pipe is not None:
+            from wspx.lab import diffusion_tools
+
+            with self.io.using("patch"):
+                text, data, files = diffusion_tools.patch(
+                    self,
+                    prompt,
+                    source=source,
+                    target=target,
+                    source_prompt=source_prompt,
+                    render=render,
+                )
+            self._attach_files(files)
+            return ToolResult(text, data)
 
         src = circuits.resolve_site(self.ir, self.resolve, source)
         dst = circuits.resolve_site(self.ir, self.resolve, target)
@@ -1274,6 +1362,70 @@ class Lab:
 
     # ------------------------------------------------------------------ trace
 
+    def _attach_files(self, files: list[tuple[bytes, str, str]]) -> None:
+        for data, name, caption in files:
+            kind = "image/png" if name.endswith(".png") else "application/octet-stream"
+            meta: dict[str, Any] = {
+                "oid": self.store.objects.put(data),
+                "media_type": kind,
+                "name": name,
+                "size": len(data),
+                "caption": caption,
+            }
+            if kind == "image/png":
+                with contextlib.suppress(Exception):
+                    from PIL import Image
+
+                    with Image.open(io.BytesIO(data)) as im:
+                        meta["width"], meta["height"] = im.size
+            self._attachments.append(meta)
+
+    def _diffusion_trace(
+        self,
+        prompt: Prompt,
+        *,
+        vs: str | None,
+        reference: Prompt | None,
+        top: int,
+        render: dict[str, Any] | None,
+    ) -> ToolResult:
+        from wspx.lab import diffusion_tools
+
+        if reference is not None:
+            raise WspxError(
+                "attribution traces (reference=…) need a token objective; on a diffusion model "
+                "compare two renders with patch, or trace vs=<revision>"
+            )
+        other = None
+        if vs is not None:
+            other = (
+                TreeState()
+                if vs == "base"
+                else TreeState.from_dict(self.repo.tree_of_oid(self.repo.resolve(vs, self.session)))
+            )
+        with self.io.using("trace"):
+            text, data, files = diffusion_tools.trace(
+                self, prompt, render, vs_state=other, vs=vs, top=top
+            )
+        self._attach_files(files)
+        blob = canonical_json({"kind": "diffusion", "data": _jsonable(data), "summary": text})
+        oid = self.store.objects.put(blob)
+        key = "t_" + short(oid, 8)
+        self.handles.register(
+            HandleKind.TRACE,
+            key,
+            make_slug("diffusion", "trace"),
+            description=text.split("\n")[0],
+            ref=oid,
+            call_id=self.context.get("call_id"),
+        )
+        self._save()
+        return ToolResult(
+            f"{text}\nsaved as {key}:{make_slug('diffusion', 'trace')}",
+            {"trace": key, "kind": "diffusion", **_jsonable(data)},
+            [key],
+        )
+
     def trace(
         self,
         prompt: Prompt,
@@ -1282,7 +1434,10 @@ class Lab:
         reference: Prompt | None = None,
         target: str | int | None = None,
         top: int = 5,
+        render: dict[str, Any] | None = None,
     ) -> ToolResult:
+        if self.pipe is not None:
+            return self._diffusion_trace(prompt, vs=vs, reference=reference, top=top, render=render)
         if target is not None:  # before any forward pass: a bad target cost two of them
             target = self.text.token_id(target)
         if reference is not None:
@@ -1346,8 +1501,13 @@ class Lab:
             raise PatchError(f"precision must be merged, adapter or promote, not {precision!r}")
         args = self._expand_unit_handles(args)
         fit: dict[str, Any] | None = None
+        remap: dict[str, Any] | None = None
         if op == "fit_lowrank":  # needs forward and backward passes, which ops cannot run
             deltas, fit = self._fit_lowrank(**args)
+        elif op == "concept_remap":  # reads the text encoder and the denoisers
+            from wspx.lab import diffusion_tools
+
+            deltas, remap = diffusion_tools.concept_remap(self, **args)
         else:
             deltas = op_registry.call(op, self._ctx(), args)
         if not deltas:
@@ -1377,6 +1537,22 @@ class Lab:
                         + ("…" if len(fit["experts_unchanged"]) > 4 else "")
                         + ")"
                         if fit["experts_unchanged"]
+                        else ""
+                    ),
+                    severity=Severity.INFO,
+                )
+            )
+        if remap is not None:
+            report.stats["concept_remap"] = remap
+            report.diagnostics.append(
+                diag(
+                    Code.REL_NORM,
+                    f"concept_remap: {remap['concept_tokens']} concept token(s) on "
+                    f"{remap['matrices']} matri{'x' if remap['matrices'] == 1 else 'ces'}, moved "
+                    f"{remap['moved']:.0%} of the way to the destination's keys and values"
+                    + (
+                        f", {remap['preserve_phrases']} preserved phrase(s) held"
+                        if remap["preserve_phrases"]
                         else ""
                     ),
                     severity=Severity.INFO,
@@ -3571,6 +3747,8 @@ def _scope_label(scope: str | None) -> str:
 
 
 def _default_scope(expression: str) -> str:
+    if "prompt(" in expression:  # what reads the text: diffusion cross-attention
+        return "*.to_k,*.to_v"
     if "writes(" in expression or "cos(" in expression:
         return "L*.*.down,L*.*.o,L*.*.out"
     if "reads(" in expression:

@@ -139,6 +139,10 @@ class TestRender:
         with pytest.raises(WspxError, match=message.replace("(", r"\(").replace(")", r"\)")):
             lab.render("a cat", **{"preset": "tiny", **kwargs})
 
+    def test_image_to_video_needs_its_image(self, lab: Any) -> None:
+        with pytest.raises(WspxError, match="WanImageToVideoPipeline needs a first image"):
+            lab.render("a cat", preset="tiny")
+
     def test_not_an_image(self, lab: Any) -> None:
         (lab.workdir / "examples" / "notes.txt").write_text("hello")
         with pytest.raises(WspxError, match="not an image"):

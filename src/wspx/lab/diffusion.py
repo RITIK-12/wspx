@@ -249,9 +249,35 @@ def rename_keys(pipeline: Pipeline) -> Callable[[dict[str, Any]], None]:
         if norm is not None and not str(norm).startswith(main + "."):
             structure["final_norm"] = None
             structure["final_norm_params"] = []
+        if structure.get("hidden") is None and stack:
+            structure["hidden"] = _width(pipeline, str(stack.get("path", "")))
         structure["pipeline"] = pipeline.info()
 
     return rename
+
+
+def _width(pipeline: Pipeline, path: str) -> int | None:
+    """The width of the main stack's stream (what grep splits writers by): its first block's
+    output on the main denoiser's recorded call. A pipeline has no token embedding or
+    ``hidden_size`` to read it from."""
+    try:
+        blocks = pipeline.get_submodule(path)
+    except AttributeError:
+        return None
+    first = next(iter(blocks.children()), None)
+    call = next((c for c in pipeline.calls if c.component == pipeline.main), None)
+    if first is None or call is None:
+        return None
+    seen: list[int] = []
+    handle = first.register_forward_hook(
+        lambda _m, _a, out: seen.append(int(_first_tensor(out).shape[-1]))
+    )
+    try:
+        with torch.no_grad():
+            pipeline([call])
+    finally:
+        handle.remove()
+    return seen[0] if seen else None
 
 
 @dataclass

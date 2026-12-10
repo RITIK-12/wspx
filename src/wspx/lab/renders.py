@@ -69,6 +69,11 @@ def call_args(
         put("negative_prompt", negative or preset.negative)
     for name, value in (("image", image), ("last_image", last_image)):
         if value is None:
+            if name in params and params[name].default is inspect.Parameter.empty:
+                raise WspxError(
+                    f"{type(pipe).__name__} needs a {'first' if name == 'image' else 'last'} "
+                    f"image: pass {name}=<a picture in the project>"
+                )
             continue
         if name not in params:
             raise WspxError(f"{type(pipe).__name__} takes no {name.replace('_', ' ')}")
@@ -82,7 +87,23 @@ def run(pipe: Any, args: dict[str, Any], *, fps: int) -> Rendered:
     import torch
 
     with torch.no_grad():
-        out = pipe(**args)
+        out = call(pipe, args)
+    frames, finite = frames_of(pipe, out)
+    return Rendered(frames, finite, fps, motion_stats(frames))
+
+
+def call(pipe: Any, args: dict[str, Any]) -> Any:
+    """Run the pipeline; what it refuses (a missing image, a size it cannot take) comes back
+    as an error that names the pipeline."""
+    try:
+        return pipe(**args)
+    except (ValueError, TypeError) as exc:
+        raise WspxError(f"{type(pipe).__name__}: {exc}") from exc
+
+
+def frames_of(pipe: Any, out: Any) -> tuple[np.ndarray, bool]:
+    """A pipeline's output (``output_type="np"``) as ``[frames, h, w, 3]`` uint8, and whether
+    every value was finite."""
     raw = getattr(out, "frames", None)
     if raw is None:
         raw = getattr(out, "images", None)
@@ -97,7 +118,26 @@ def run(pipe: Any, args: dict[str, Any], *, fps: int) -> Rendered:
         arr = np.moveaxis(arr, 1, -1)
     finite = bool(np.isfinite(arr).all())
     frames = (np.clip(np.nan_to_num(arr), 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
-    return Rendered(frames, finite, fps, motion_stats(frames))
+    return frames, finite
+
+
+def grid(rows: list[list[np.ndarray]], labels: list[str], edge: int = SHEET_EDGE) -> bytes:
+    """Rows of frames as one PNG, each row labelled at its left edge."""
+    from PIL import Image, ImageDraw
+
+    h, w = rows[0][0].shape[:2]
+    scale = min(1.0, edge / max(h, w))
+    cw, ch = max(1, round(w * scale)), max(1, round(h * scale))
+    cols = max(len(r) for r in rows)
+    sheet = Image.new("RGB", (cols * cw, len(rows) * ch), (0, 0, 0))
+    draw = ImageDraw.Draw(sheet)
+    for y, (row, label) in enumerate(zip(rows, labels, strict=True)):
+        for x, frame in enumerate(row):
+            sheet.paste(Image.fromarray(frame).resize((cw, ch)), (x * cw, y * ch))
+        draw.text((3, y * ch + 2), label, fill=(255, 255, 0))
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def motion_stats(frames: np.ndarray) -> dict[str, float]:

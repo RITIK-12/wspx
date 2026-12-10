@@ -75,7 +75,9 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
         hits = (
             lab.grep(a.expression, scope=a.scope, axis=a.axis, top=a.top, name=a.name)
             if name == "grep"
-            else lab.activations(prompt_arg(a.prompts), scope=a.scope, top=a.top, name=a.name)
+            else lab.activations(
+                prompt_arg(a.prompts), scope=a.scope, top=a.top, name=a.name, render=_render(a)
+            )
         )
         return ToolResult(
             hits.summary, {"handle": hits.handle, "hits": [h.__dict__ for h in hits]}, [hits.handle]
@@ -89,6 +91,7 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
             name=a.name,
             layer=a.layer,
             position=a.position,
+            render=_render(a),
         )
         return ToolResult(
             d.summary,
@@ -119,10 +122,17 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
             reference=prompt_arg(a.reference),
             target=a.target,
             top=a.top,
+            render=_render(a),
         )
     if name == "attention":
         return lab.attention(
-            prompt_arg(a.prompt), layer=a.layer, heads=a.heads, query=a.query, top=a.top
+            prompt_arg(a.prompt),
+            layer=a.layer,
+            heads=a.heads,
+            query=a.query,
+            top=a.top,
+            token=a.token,
+            render=_render(a),
         )
     if name == "patch":
         return lab.patch(
@@ -133,6 +143,7 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
             positions=a.positions,
             token=a.token,
             top=a.top,
+            render=_render(a),
         )
     if name == "edit":
         p = lab.edit_op(a.op, precision=a.precision, scope=a.scope, **a.args)
@@ -217,3 +228,9 @@ def prompt_arg(value: Any) -> Any:
     if isinstance(value, list):
         return [prompt_arg(v) if isinstance(v, str) and v.strip()[:1] == "{" else v for v in value]
     return value
+
+
+def _render(a: Any) -> dict[str, Any] | None:
+    """A probe's ``render`` inputs (diffusion models), as the lab takes them."""
+    found = getattr(a, "render", None)
+    return found.model_dump(exclude_none=True) if found is not None else None

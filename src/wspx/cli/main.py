@@ -101,8 +101,32 @@ def _tool(session: str | None, name: str, args: dict[str, Any]) -> None:
         _fail(exc)
         return
     typer.echo(result.get("summary", ""))
+    for item in result.get("attachments") or []:
+        typer.echo(f"  {item.get('name') or 'attachment'}: `wspx media get {item['oid']}`")
     if not result.get("ok", True):
         raise typer.Exit(1)
+
+
+RenderOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--render",
+        help='Diffusion models: the render to probe, as JSON, e.g. \'{"image": "examples/1.png", '
+        '"preset": "loop", "steps": "0-9"}\'.',
+    ),
+]
+
+
+def _render_opt(value: str | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    try:
+        found = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"--render takes a JSON object ({exc})") from exc
+    if not isinstance(found, dict):
+        raise typer.BadParameter("--render takes a JSON object")
+    return found
 
 
 @app.callback(invoke_without_command=True)
@@ -819,9 +843,20 @@ def activations(
     scope: Annotated[str | None, typer.Option("--in")] = None,
     top: Annotated[int, typer.Option("--top")] = 20,
     name: Annotated[str | None, typer.Option("--as")] = None,
+    render: RenderOpt = None,
 ) -> None:
     """Rank the input features of matrices by activation on prompts (runs the model)."""
-    _tool(session, "activations", {"prompts": prompts, "in": scope, "top": top, "name": name})
+    _tool(
+        session,
+        "activations",
+        {
+            "prompts": prompts,
+            "in": scope,
+            "top": top,
+            "name": name,
+            "render": _render_opt(render),
+        },
+    )
 
 
 @app.command()
@@ -851,6 +886,7 @@ def contrast(
     position: Annotated[
         str, typer.Option("--position", help="last token, or the mean over tokens")
     ] = "last",
+    render: RenderOpt = None,
 ) -> None:
     """Build a direction from two prompt sets."""
     _tool(
@@ -862,6 +898,7 @@ def contrast(
             "name": name,
             "layer": layer,
             "position": position,
+            "render": _render_opt(render),
         },
     )
 
@@ -957,12 +994,20 @@ def trace(
     top: Annotated[
         int, typer.Option("--top", help="Tokens per block in the logit lens, and units listed.")
     ] = 5,
+    render: RenderOpt = None,
 ) -> None:
     """Forward, diff (--vs) or attribution (--reference) trace."""
     _tool(
         session,
         "trace",
-        {"prompt": prompt, "vs": vs, "reference": reference, "target": target, "top": top},
+        {
+            "prompt": prompt,
+            "vs": vs,
+            "reference": reference,
+            "target": target,
+            "top": top,
+            "render": _render_opt(render),
+        },
     )
 
 
@@ -1243,12 +1288,25 @@ def attention(
         int, typer.Option("--query", help="Query position (negative from the end).")
     ] = -1,
     top: Annotated[int, typer.Option("--top", help="Keys per head.")] = 5,
+    token: Annotated[
+        str | None,
+        typer.Option("--token", help="Diffusion models: the prompt word whose map to draw."),
+    ] = None,
+    render: RenderOpt = None,
 ) -> None:
     """Attention patterns on one pass of a layer."""
     _tool(
         session,
         "attention",
-        {"prompt": prompt, "layer": layer, "heads": heads, "query": query, "top": top},
+        {
+            "prompt": prompt,
+            "layer": layer,
+            "heads": heads,
+            "query": query,
+            "top": top,
+            "token": token,
+            "render": _render_opt(render),
+        },
     )
 
 
@@ -1268,6 +1326,7 @@ def patch(
     ] = None,
     token: Annotated[str | None, typer.Option("--token", help="Report this token's log p.")] = None,
     top: Annotated[int, typer.Option("--top")] = 5,
+    render: RenderOpt = None,
 ) -> None:
     """Activation patching: replace one site's output with another's."""
     _tool(
@@ -1281,6 +1340,7 @@ def patch(
             "positions": positions,
             "token": token,
             "top": top,
+            "render": _render_opt(render),
         },
     )
 

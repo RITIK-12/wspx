@@ -7,10 +7,13 @@ stream; for a reader, what one neuron reads from it.
 Fields: ``norm colnorm rownorm absmax mean std kurtosis max min rank nan inf``.
 Functions: ``writes("tok")`` (cosine with the token's unembedding, final-norm
 scale folded in), ``reads("tok")`` (cosine with the token's embedding, the
-block's pre-norm scale folded in), ``cos(dir:name)``, ``abs(x)``. Tokens may
-be written as ids (``writes(1234)``). Comparisons, ``and``/``or``/``not`` and
-arithmetic combine them; ``4σ`` on the right of a comparison means four
-standard deviations above the mean of the left side across the scope.
+block's pre-norm scale folded in), ``cos(dir:name)``, ``abs(x)``, and on a
+diffusion model ``prompt("phrase")`` (cosine with what the layer reads when its
+denoiser reads the phrase: the mean of its input over the phrase's tokens, for
+cross-attention keys and values). Tokens may be written as ids
+(``writes(1234)``). Comparisons, ``and``/``or``/``not`` and arithmetic combine
+them; ``4σ`` on the right of a comparison means four standard deviations above
+the mean of the left side across the scope.
 
 The ranking key is the left side of the first comparison (or the whole
 expression when it is a plain value).
@@ -47,7 +50,7 @@ FIELDS = frozenset(
         "inf",
     }
 )
-FUNCS = frozenset({"writes", "reads", "cos", "abs"})
+FUNCS = frozenset({"writes", "reads", "cos", "abs", "prompt"})
 CHUNK_UNITS = 8192
 
 # --------------------------------------------------------------------------- parsing
@@ -222,6 +225,8 @@ class _Parser:
             return inner
         self.take()
         kind, value = tok
+        if func == "prompt" and kind != "str":
+            raise GrepError('prompt() takes a phrase in quotes, e.g. prompt("anime")')
         if kind == "str":
             return _unquote(value)
         if kind == "num":
@@ -318,6 +323,8 @@ class Environment:
     params: Mapping[str, torch.Tensor]
     token_id: Callable[[str | int], int] | None = None
     direction: Callable[[str], torch.Tensor] | None = None
+    prompt: Callable[[str, Target], torch.Tensor] | None = None
+    """A diffusion model's ``prompt("phrase")``: what ``target``'s layer reads from it."""
     _cache: dict[str, torch.Tensor] = field(default_factory=dict)
 
     def vocab_row(self, kind: str, token: str | int) -> torch.Tensor:
@@ -491,6 +498,15 @@ def _default_axis(ir: ModelIR, target: Target, free: list[int], prefer: str | No
             unit_dim = role.out_dim
         elif hidden and shape[role.out_dim] == hidden and shape[role.in_dim] != hidden:
             unit_dim = role.in_dim
+        elif (
+            hidden
+            and shape[role.out_dim] == hidden
+            and role.kind == "writer"
+            and ("pipeline" in ir.structure)
+        ):
+            # a diffusion block's attention output is square (width to width): its role says
+            # it writes the stream, so a unit is what one input feature writes
+            unit_dim = role.in_dim
         else:
             unit_dim = role.out_dim
     elif prefer is not None and hidden:
@@ -583,6 +599,13 @@ class _Eval:
                 return self.cosine(self.env.vocab_row("writes", node.arg), self.env.final_scale())
             if node.func == "reads":
                 return self.cosine(self.env.vocab_row("reads", node.arg), self._pre_norm_scale())
+            if node.func == "prompt":
+                if self.env.prompt is None:
+                    raise GrepError(
+                        "prompt() is for diffusion models: what a cross-attention layer reads "
+                        "from a phrase"
+                    )
+                return self.cosine(self.env.prompt(str(node.arg), self.b.target))
             if node.func == "cos":
                 if self.env.direction is None:
                     raise GrepError("cos() needs a session with directions")
@@ -774,8 +797,8 @@ def grep(
     tree = parse(expression)
     key = ranking_key(tree)
     boolean = _is_boolean(tree)
-    names = set(re.findall(r"[a-z]+", expression))
-    prefer = "writes" if "writes" in names else "reads" if "reads" in names else None
+    names = uses_fields(tree)  # not the words inside a phrase: prompt("writes a letter")
+    prefer = "writes" if "writes" in names else "reads" if names & {"reads", "prompt"} else None
     if axis is None:  # colnorm and rownorm name their axis
         axis = "col" if "colnorm" in names else "row" if "rownorm" in names else None
     started = time.perf_counter()

@@ -594,6 +594,24 @@ def _rows(ctx: OpContext, value: Any) -> torch.Tensor:
     return torch.stack(rows)
 
 
+def concept_remap(
+    ctx: OpContext,
+    targets: Any,
+    *,
+    concept: Any,
+    to: Any,
+    preserve: Any = None,
+    strength: float = 1.0,
+    ridge: float = 0.1,
+) -> list[TensorDelta]:
+    """A diffusion model's closed-form cross-attention edit (TIME, UCE): what the keys and
+    values in ``targets`` read from ``concept`` becomes what they read from ``to``, with
+    ``preserve`` phrases held, by ridge least squares (``fit_write`` on each matrix). It
+    runs the text encoder and the denoisers to read the phrases, so the lab runs it
+    (``edit op="concept_remap"``)."""
+    raise PatchError("concept_remap runs in the lab: edit op='concept_remap'")
+
+
 BUILTIN: dict[str, Callable[..., list[TensorDelta]]] = {
     "ablate": ablate,
     "set": set_,
@@ -606,6 +624,7 @@ BUILTIN: dict[str, Callable[..., list[TensorDelta]]] = {
     "placebo": placebo,
     "fit_write": fit_write,
     "fit_lowrank": fit_lowrank,
+    "concept_remap": concept_remap,
 }
 
 

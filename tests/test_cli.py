@@ -454,3 +454,18 @@ def test_render_saves_what_it_returns(monkeypatch: pytest.MonkeyPatch, tmp_path:
     got = runner.invoke(main.app, ["media", "get", "sha256:v", "-o", str(target)])
     assert got.exit_code == 0, got.output
     assert target.read_bytes() == blobs["sha256:v"]
+
+
+def test_probes_take_a_render_as_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeControl()
+    monkeypatch.setattr(main, "_control", lambda: fake)
+    cli_config.save(cli_config.CliConfig("u", "t", "s_9"))
+    render = '{"image": "examples/1.png", "steps": "0-9"}'
+    argv = ["attention", "a cat", "--layer", "L3", "--token", "cat", "--render", render]
+    result = runner.invoke(main.app, argv)
+    assert result.exit_code == 0, result.output
+    assert fake.calls[-1][2]["render"] == {"image": "examples/1.png", "steps": "0-9"}
+    assert fake.calls[-1][2]["token"] == "cat"
+    bad = runner.invoke(main.app, ["trace", "a cat", "--render", "[1]"])
+    assert bad.exit_code != 0
+    assert "JSON object" in re.sub(r"\x1b\[[0-9;]*m", "", bad.output)

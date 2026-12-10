@@ -80,6 +80,28 @@ class GrepArgs(_Args):
     )
 
 
+class RenderInputs(_Args):
+    """What a probe on a diffusion model renders: its inputs, preset, seed and steps."""
+
+    image: str | None = Field(None, description="A first image in the project.")
+    last_image: str | None = Field(None, description="A last image in the project.")
+    preset: str = Field("loop", description="A [render.<name>] preset.")
+    seed: int | None = Field(None, description="The noise seed (the preset's otherwise).")
+    steps: str | None = Field(
+        None,
+        description="Steps kept: 5, 0-9, or timesteps as a fraction t0.8-1.0 (1.0 is pure "
+        "noise); default every step.",
+    )
+    negative: str = Field("", description="A negative prompt.")
+
+
+RenderField = Field(
+    None,
+    description="Diffusion models: the render to probe (image, last_image, preset, seed, "
+    "steps); prompts are text, layers are blocks (L12, transformer_2:L12).",
+)
+
+
 class ActivationsArgs(_Args):
     prompts: list[Prompt] | str = Field(
         description="An array of prompts (text, token ids or image prompts) or a .jsonl prompt "
@@ -97,6 +119,7 @@ class ActivationsArgs(_Args):
     name: str | None = Field(
         None, description="Your name for the result set, shown with its handle."
     )
+    render: RenderInputs | None = RenderField
 
 
 class ShowArgs(_Args):
@@ -130,6 +153,7 @@ class ContrastArgs(_Args):
         "of a layer that runs more than once (default: the middle layer, first pass).",
     )
     position: Literal["last", "mean"] = "last"
+    render: RenderInputs | None = RenderField
 
 
 class GenerateArgs(_Args):
@@ -172,6 +196,7 @@ class TraceArgs(_Args):
     top: int = Field(
         5, ge=1, le=50, description="Tokens per block in the logit lens, and units listed."
     )
+    render: RenderInputs | None = RenderField
 
 
 EDIT_OPS = {
@@ -186,6 +211,8 @@ EDIT_OPS = {
     "fit_write": "fit_write(target, *, inputs, outputs, rank=1, ridge=0.001)",
     "fit_lowrank": "fit_lowrank(targets, *, prompts, completions, rank=4, steps=30, lr=0.001, "
     "decay=0.0001, batch=8)",
+    "concept_remap": "concept_remap(targets, *, concept, to, preserve=None, strength=1.0, "
+    "ridge=0.1)",
 }
 """The built-in ops ``edit`` stages, by signature (tests keep this in step with the ops)."""
 
@@ -208,7 +235,9 @@ class EditArgs(_Args):
         "expert, re-encoded in the checkpoint's format) at once, learnt by a few gradient steps "
         "so the model writes each completion after its prompt; prompts may be chats with "
         "images, and batch pairs share a forward pass (pick targets with trace reference=… "
-        "attribution). Merging uses "
+        "attribution). concept_remap (diffusion models): what cross-attention keys and values "
+        "(e.g. ['L*.attn2.to_k', 'L*.attn2.to_v']) read from the concept phrase(s) becomes what "
+        "they read from to, preserve phrases held, closed form per matrix. Merging uses "
         "orthogonalize (vcs merge strategies).",
     )
     args: dict[str, Any] = Field(
@@ -234,6 +263,12 @@ class AttentionArgs(_Args):
     heads: list[int] | None = Field(None, description="Heads to show (default: all).")
     query: int = Field(-1, description="Query position (negative counts from the end).")
     top: int = Field(5, ge=1, le=64, description="Keys shown per head.")
+    token: str | None = Field(
+        None,
+        description="Diffusion models: the prompt word whose cross-attention map to draw "
+        "(default: the most read).",
+    )
+    render: RenderInputs | None = RenderField
 
 
 class PatchArgs(_Args):
@@ -255,6 +290,7 @@ class PatchArgs(_Args):
     )
     token: str | None = Field(None, description="Report this token's log probability too.")
     top: int = Field(5, ge=1, le=50)
+    render: RenderInputs | None = RenderField
 
 
 class CheckArgs(_Args):
