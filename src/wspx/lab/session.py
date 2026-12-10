@@ -2637,7 +2637,10 @@ class Lab:
         head = self.repo.head(self.session)
         branch = self.repo.current_branch(self.session) or "(detached)"
         lines = [f"on {branch} at {short(head) if head else '(base)'}"]
-        if self.engine.name != "hf":
+        if self.renderer is not None:
+            lines.append(f"engine: {self.renderer.describe()}")
+            lines += [f"  ! {n}" for n in self.engine.notes]
+        elif self.engine.name != "hf":
             lines.append(self.engine.describe())  # type: ignore[attr-defined]
             lines += [f"  ! {n}" for n in self.engine.notes]
         elif self.engine.notes:  # why vLLM does not serve this lab

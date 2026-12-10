@@ -596,7 +596,6 @@ def _start_omni(lab: Any, python: str) -> Any:
     if not lab.tree.state.tensors():  # edited weights load at the first render
         renderer.serve(lab.tree_key(), Path(lab.source_dir))
     lab.renderer = renderer
-    lab.engine.notes.append(renderer.describe())
     print(f"wspx lab: {renderer.describe()}", file=sys.stderr, flush=True)
     return renderer
 

@@ -196,6 +196,9 @@ class DiffusersEngine(Engine):
     def label(self) -> str:
         return "Diffusers"
 
+    def describe(self) -> str:
+        return "engine: Diffusers renders in the lab, with the working tree's weights"
+
 
 def item_seed(seed: int, prompt: Any) -> int:
     """A sampling seed for one item: the call's seed and the item itself, so the item draws

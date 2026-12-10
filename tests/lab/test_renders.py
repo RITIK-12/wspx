@@ -153,6 +153,9 @@ class TestRender:
         assert "staged only" in [g["prompt"] for g in mine]
         assert "staged only" not in [g["prompt"] for g in theirs]
 
+    def test_status_names_the_engine(self, lab: Any) -> None:
+        assert "engine: Diffusers renders in the lab" in lab.status().summary
+
     def test_first_and_last_image(self, lab: Any) -> None:
         result = lab.render(
             "a cat turns", image="examples/first.png", last_image="examples/last.png", preset="tiny"

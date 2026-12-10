@@ -143,6 +143,9 @@ class TestOmni:
             base = render(lab)
             assert renderer.starts == 1
             assert renderer.dropped == {"boundary_ratio"}  # this stand-in does not take it
+            status = lab.status().summary
+            assert "engine: vLLM-Omni renders" in status
+            assert "this vLLM-Omni takes no boundary_ratio" in status
             again = render(lab, seed=7)
             assert renderer.starts == 1  # same weights: no restart
             assert "cached" not in again.summary
