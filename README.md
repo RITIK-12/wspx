@@ -100,12 +100,13 @@ wspx vcs commit -m "Project out the loop direction in L15/L19 down_proj"
 | inspect | `show` | Stats, histogram, spectrum and vocabulary of a slice |
 | inspect | `grep` | Ranks weight units by an expression (no forward pass) |
 | probe | `generate` | Samples from the current weights |
+| probe | `render` | A diffusion model's video (or image) at a preset and seed, with a contact sheet and keyframes |
 | probe | `trace` | Logit lens per layer call (each pass of a looped layer), routed experts and top writers; diff (`--vs`) and attribution traces |
 | probe | `activations` | Ranks input features by how strongly they fire on prompts |
 | probe | `contrast` | A direction from two prompt sets, and its top writers |
 | probe | `attention` | Each head's attention on one pass of a layer (`L9@2`): strongest keys, sink share, entropy |
 | probe | `patch` | Activation patching: one site's output (another pass, another prompt) in place of another's |
-| edit | `edit` | Stages `ablate`, `set`, `scale`, `project_out`, `bake_steer`, `rank_one_write`, `transplant` (`source="base"` restores weights), `fit_write` (a rank-k change fitted to input/output pairs), `fit_lowrank` (low-rank changes on several layers by gradient steps) or `placebo` (a random control edit) |
+| edit | `edit` | Stages `ablate`, `set`, `scale`, `project_out`, `bake_steer`, `rank_one_write`, `transplant` (`source="base"` restores weights), `fit_write` (a rank-k change fitted to input/output pairs), `fit_lowrank` (low-rank changes on several layers by gradient steps), `concept_remap` (a diffusion model reads one phrase as another) or `placebo` (a random control edit) |
 | edit | `check` | Static, numeric and smoke diagnostics, each with suggested fixes; with vLLM, whether vLLM took the edit |
 | keep | `test` | Test suites, paired against another revision, at a size, with samples per item and a null band |
 | keep | `compare` | The paired change between two weight states: CI, items fixed and broken, per category, against the null band |
@@ -250,6 +251,21 @@ A video is `{"type": "video", "video": "clip.mp4"}` or a list of frame files.
 `generate_many` batches greedy answers and records the log-probability of the
 watched tokens at each step.
 
+On diffusion models, a suite renders and a judge model looks at the frames:
+
+```python
+@suite(split="dev")
+def anime_look(model):
+    r = model.render("a girl turns and smiles", image="prompts/girl.png")
+    yield expect.judge_media(r, "Flat anime shading and clean line art in every frame")
+    yield expect.true(r.frozen < 0.2, "few frozen frame pairs")
+```
+
+A render's `motion` (mean change between frames), `frozen` (share of frame
+pairs that barely change) and `flicker` come from its frames. The judge is shown
+the contact sheet and keyframes; `--null` sizes its placebo edits by how much
+they change the denoiser's predictions.
+
 ## Export
 
 ```bash
@@ -311,6 +327,14 @@ memory = 0.85               # share of its GPU; unset, all but what the lab keep
 max_model_len = 8192
 check_pushes = false        # compare transformers and vLLM after every push of edited weights
 
+[render.loop]               # diffusion models; `final` is the other built-in preset
+width = 480
+height = 272
+frames = 33
+steps = 20
+guidance = 3.5
+seed = 0
+
 [check]
 max_rel_norm = 0.05
 max_canary_kl = 0.10
@@ -360,6 +384,25 @@ arch` prints it. Nothing in the map is guessed from names or patterns.
 
 Vision-language checkpoints load with their vision tower and processor, and take
 text, image and video prompts.
+
+Diffusers pipelines (a folder or repo with `model_index.json`, such as
+`Wan-AI/Wan2.2-I2V-A14B-Diffusers`) load as one model with every component
+editable. The main denoiser's keys are bare (`L12.attn2.to_k`); every other
+component's carry its name (`transformer_2:L12.attn2.to_k`, `vae:decoder.conv_in`).
+
+```bash
+wspx render "a girl turns and smiles" --image prompts/girl.png --preset loop
+wspx grep 'prompt("photo") > 0.2' --top 20
+wspx trace "a girl turns and smiles" --render '{"image": "prompts/girl.png", "steps": "t0.8-1.0"}'
+wspx edit concept_remap 'targets=["*.attn2.to_k","*.attn2.to_v"]' concept=photo to=anime preserve=girl
+```
+
+Renders are kept, so the same weights, preset, seed and inputs render once.
+`prompt("…")` ranks the rows of the layers that read the text by how they read a
+phrase. Probes take `--render`: the images, preset, seed and the denoising steps
+to look at (`5`, `0-9`, or `t0.8-1.0` for the noisiest fifth of the schedule).
+`trace` adds a preview of the predicted clean frame, `attention` the frame-to-frame
+and text-token attention, and `patch` the change at each step.
 
 ## Development
 
