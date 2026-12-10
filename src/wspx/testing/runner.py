@@ -54,9 +54,16 @@ def _load_python(path: Path) -> list[Suite]:
     if spec is None or spec.loader is None:
         raise WspxError(f"cannot import {path}")
     module = importlib.util.module_from_spec(spec)
+    # Registered, so inspect finds a benchmark class's source for its hash. Seen live (0.3.3):
+    # unregistered, inspect.getsource raised, the hash fell back to the class name, and runs
+    # cached before a change to the benchmark's code were reused after it.
+    sys.modules[spec.name] = module
     sys.path.insert(0, str(path.parent))
     try:
         spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
     finally:
         sys.path.remove(str(path.parent))
     found = api.collect()
