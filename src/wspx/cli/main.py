@@ -51,6 +51,11 @@ app.add_typer(export_app, name="export")
 app.add_typer(keys_app, name="keys")
 app.add_typer(limits_app, name="limits")
 app.add_typer(hook_app, name="hook")
+engines_app = typer.Typer(
+    help="The vLLM build that fits this machine, installed where wspx keeps its data.",
+    no_args_is_help=True,
+)
+app.add_typer(engines_app, name="engines")
 
 Session = Annotated[
     str | None, typer.Option("--session", "-s", help="Session id (default: the last one used).")
@@ -1250,9 +1255,97 @@ def usage(session: Session = None) -> None:
     )
 
 
+@engines_app.command("list")
+def engines_list() -> None:
+    """This machine, the builds that fit it, and what is installed."""
+    from wspx import engines
+
+    machine = engines.detect()
+    choice = engines.choose(machine)
+    typer.echo(f"machine: {machine.describe()}")
+    for build in choice.builds:
+        typer.echo(f"  fits: {build.describe()}")
+    for note in choice.notes:
+        typer.echo(f"  note: {note}")
+    found = engines.installed()
+    typer.echo("installed:" + ("" if found else " none (`wspx engines install`)"))
+    for env in found:
+        typer.echo(f"  {env.describe()}")
+
+
+@engines_app.command("install")
+def engines_install(
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Do not ask before downloading.")
+    ] = False,
+    repair: Annotated[
+        bool, typer.Option("--repair", help="Build again, even what is installed and works.")
+    ] = False,
+    engine: Annotated[str | None, typer.Option("--engine", help="Only vllm or vllm-omni.")] = None,
+) -> None:
+    """Install the vLLM build (and vLLM-Omni, where it runs) that fits this machine."""
+    from wspx import engines
+    from wspx.paths import engines_dir
+
+    machine = engines.detect()
+    choice = engines.choose(machine)
+    typer.echo(f"machine: {machine.describe()}")
+    for note in choice.notes:
+        typer.echo(f"  note: {note}")
+    builds = [b for b in choice.builds if engine in (None, b.engine)]
+    ready = {e.path.name for e in engines.installed() if e.verified}
+    todo = [b for b in builds if repair or b.folder not in ready]
+    if not builds:
+        typer.echo("nothing to install here: transformers and Diffusers generate")
+        return
+    if not todo:
+        typer.echo("already installed: " + ", ".join(b.folder for b in builds))
+        return
+    total = sum(b.approx_gb for b in todo)
+    typer.echo(f"to install, about {total:g} GB in all, into {engines_dir()}:")
+    for build in todo:
+        typer.echo(f"  {build.describe()}")
+    if not yes and not typer.confirm("Download and install?", default=True):
+        raise typer.Exit(1)
+    failed = []
+    for build in todo:
+        try:
+            result = engines.install(build, log=typer.echo)
+        except WspxError as exc:
+            _fail(exc)
+            return
+        typer.echo(result.describe())
+        if not result.verified:
+            failed.append(build.folder)
+    if failed:
+        typer.secho(
+            f"{', '.join(failed)} failed its check: transformers generates instead; "
+            "`wspx engines install --repair` tries again",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+
+@engines_app.command("remove")
+def engines_remove(name: Annotated[str, typer.Argument(help="e.g. vllm-cuda")]) -> None:
+    """Delete an engine environment the installer built."""
+    from wspx import engines
+
+    try:
+        typer.echo(f"removed {engines.remove(name)}")
+    except WspxError as exc:
+        _fail(exc)
+
+
 @app.command()
 def doctor() -> None:
     """Which limits are set, what is running, and where each provider's own caps live."""
+    from wspx import engines
+
+    for name in ("vllm", "vllm-omni"):
+        found = engines.find_python(name)
+        typer.echo(f"{name}: {found or 'not installed here (`wspx engines install`)'}")
     cfg = cli_config.load()
     modal_ok = (Path.home() / ".modal.toml").exists()
     typer.echo(f"modal token: {'found' if modal_ok else 'missing (run `wspx login`)'}")

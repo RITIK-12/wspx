@@ -48,7 +48,16 @@ from wspx.lab.tree import TreeState, WorkingTree
 WORKER = Path(__file__).with_name("vllm_worker.py")
 EXTENSION = Path(__file__).with_name("vllm_ext.py")
 EXTENSION_CLS = "wspx_vllm_ext.WspxWorkerExtension"
-VLLM_PYTHON = os.environ.get("WSPX_VLLM_PYTHON", "/opt/vllm/bin/python")
+
+
+def vllm_python() -> str:
+    """The Python with vLLM in it: ``WSPX_VLLM_PYTHON``, else an environment ``wspx engines
+    install`` built and checked, else the cloud image's (:func:`wspx.engines.find_python`)."""
+    from wspx.engines import CLOUD_PYTHON, find_python
+
+    return find_python("vllm") or CLOUD_PYTHON
+
+
 READY_TIMEOUT_S = 45 * 60
 AGREEMENT_TOKENS = 16
 AGREEMENT_TOP = 20
@@ -356,9 +365,10 @@ def _floor(share: float) -> float:
     return max(math.floor(share * 100) / 100, 0.0)
 
 
-def supported_archs(python: str = VLLM_PYTHON) -> set[str] | None:
+def supported_archs(python: str | None = None) -> set[str] | None:
     """Architectures this vLLM build serves (``None``: it could not be asked). Read from
     ``wspx-archs.json`` beside the vLLM environment when the image wrote one, else asked."""
+    python = python or vllm_python()
     baked = Path(python).parent.parent / "wspx-archs.json"
     cache = Path(tempfile.gettempdir()) / "wspx-vllm-archs.json"
     for f in (baked, cache):
@@ -389,12 +399,19 @@ def supported_archs(python: str = VLLM_PYTHON) -> set[str] | None:
     return set(archs)
 
 
-def can_serve(source: Path, *, python: str = VLLM_PYTHON) -> tuple[bool, str]:
+def can_serve(source: Path, *, python: str | None = None) -> tuple[bool, str]:
     """Whether vLLM can serve this checkpoint with wspx's edits reaching it, and if not why."""
-    if not torch.cuda.is_available():
-        return False, "there is no GPU"
+    python = python or vllm_python()
     if not Path(python).exists():
-        return False, "this lab image has no vLLM (the vLLM lab image does)"
+        return False, (
+            "no vLLM is installed for this lab (the cloud's vLLM lab image has one; locally, "
+            "`wspx engines install` adds the build that fits this machine)"
+        )
+    if not torch.cuda.is_available():
+        return False, (
+            "edits reach vLLM over CUDA IPC, and this machine has no CUDA GPU (live edits on "
+            "vLLM-Metal and vLLM's CPU build are not built yet)"
+        )
     config_file = Path(source) / "config.json"
     if not config_file.is_file():
         return False, "the model has no config.json (a custom module)"
@@ -440,7 +457,7 @@ class VLLMEngine(Engine):
         http: httpx.Client | None = None,
         transport: Transport | None = None,
         state_key: Callable[[TreeState], str] = lambda s: "",
-        python: str = VLLM_PYTHON,
+        python: str | None = None,
         dtype: str = "bfloat16",
         trust_remote_code: bool = False,
         log: Path | None = None,
@@ -483,6 +500,7 @@ class VLLMEngine(Engine):
         self.log = log
         self.plan = plan
         self.restarts = 0
+        python = python or vllm_python()
         self._launch_args = (python, dtype, trust_remote_code)
         self._closing = False
         if http is None:
@@ -510,8 +528,8 @@ class VLLMEngine(Engine):
             raise WspxError(f"engine = 'vllm' cannot serve this model: {UNSERVED[model_type]}")
         if not Path(python).exists():
             raise WspxError(
-                f"no vLLM environment at {python}: the vLLM engine needs the vLLM lab image "
-                "(or WSPX_VLLM_PYTHON pointing at a Python with vllm installed)"
+                f"no vLLM environment at {python}: the vLLM engine needs the vLLM lab image, "
+                "`wspx engines install`, or WSPX_VLLM_PYTHON pointing at a Python with vllm"
             )
         recipe_args, recipe_env = RECIPES.get(model_type or "", ([], {}))
         port = free_port()
