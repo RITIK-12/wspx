@@ -45,6 +45,10 @@ class Attachment:
         return self.media_type.startswith("image/")
 
     @property
+    def video(self) -> bool:
+        return self.media_type.startswith("video/")
+
+    @property
     def pdf(self) -> bool:
         return self.media_type == "application/pdf"
 
@@ -98,12 +102,16 @@ class Media:
         provider: str,
         vision: bool = True,
         files: bool = True,
+        video: bool = False,
     ) -> None:
         self.fetch = fetch
         self.provider = provider
         self.vision = vision
         self.files = files
         """Whether the provider takes PDFs (other files are sent as text or a placeholder)."""
+        self.video = video
+        """Whether the provider takes video in a message (a render's frames go as its contact
+        sheet and keyframes otherwise, which ``render`` attaches beside it)."""
         self._cache: dict[tuple[str, str], Part] = {}
 
     def visible(self, messages: list[Any]) -> set[str]:
@@ -122,15 +130,27 @@ class Media:
             out.update(a.oid for a in found[:PER_MESSAGE])
         return out
 
-    def parts(self, items: list[Attachment], visible: set[str]) -> list[Part]:
-        return [self.part(a, a.oid in visible) for a in items]
+    def parts(
+        self, items: list[Attachment], visible: set[str], *, video: bool = True
+    ) -> list[Part]:
+        """``video=False``: where the provider takes no video even if it takes it elsewhere
+        (a tool result)."""
+        return [self.part(a, a.oid in visible, video=video) for a in items]
 
-    def part(self, a: Attachment, visible: bool) -> Part:
+    def part(self, a: Attachment, visible: bool, *, video: bool = True) -> Part:
         if not visible:
             return Part(a, text=f"[attachment {a.label()}: shown earlier, no longer sent]")
         if a.image and not self.vision:
             return Part(a, text=f"[image {a.label()}: this model does not take images]")
-        if not (a.image or a.text or (a.pdf and self.files)):
+        if a.video and not (self.video and video and self.vision):
+            return Part(
+                a,
+                text=f"[video {a.label()}: not sent here; its contact sheet and keyframes, "
+                "attached beside it, show its frames]",
+            )
+        if a.video and a.size > LIMITS.get(self.provider, LIMITS["compat"])[1]:
+            return Part(a, text=f"[video {a.label()}: too large to send; see its contact sheet]")
+        if not (a.image or a.text or a.video or (a.pdf and self.files)):
             return Part(a, text=f"[file {a.label()}: not a type this model reads]")
         key = (self.provider, a.oid)
         if key in self._cache:

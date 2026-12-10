@@ -935,6 +935,172 @@ class Lab:
         self._attachments.append(meta)
         return meta
 
+    # ------------------------------------------------------------------ render
+
+    def render(
+        self,
+        prompt: str,
+        *,
+        image: str | None = None,
+        last_image: str | None = None,
+        negative: str = "",
+        preset: str = "loop",
+        seed: int | None = None,
+    ) -> ToolResult:
+        """Render the working tree's weights (a diffusion model) at a preset with a fixed
+        seed: the video (or image), a contact sheet and keyframes come back attached, and the
+        render is kept, so the same weights, preset, seed and inputs render once."""
+        from wspx.lab import renders
+
+        if self.pipe is None:
+            raise WspxError(
+                "render is for diffusion models (a Diffusers pipeline); a language model generates"
+            )
+        if preset not in self.config.render:
+            raise WspxError(
+                f"no render preset {preset!r}; presets: {', '.join(self.config.render)} "
+                "([render.<name>] in wspx.toml)"
+            )
+        p = self.config.render[preset]
+        seed = p.seed if seed is None else int(seed)
+        pictures = {
+            name: self._render_image(path)
+            for name, path in (("image", image), ("last_image", last_image))
+            if path
+        }
+        ident = {
+            "prompt": prompt,
+            "negative": negative,
+            "preset": preset,
+            "settings": p.model_dump(),
+            "seed": seed,
+            "images": {k: hashlib.sha256(data).hexdigest() for k, (data, _) in pictures.items()},
+            "pipeline": type(self.pipe).__name__,
+            "engine": self.engine.name,
+        }
+        key = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:24]
+        rel = f"renders/{self.tree_key()}/{key}.json"
+        raw = self.store.read_file(rel)
+        cached = raw is not None
+        if raw is not None:
+            record = json.loads(raw)
+        else:
+            args = renders.call_args(
+                self.pipe,
+                prompt=prompt,
+                preset=p,
+                seed=seed,
+                image=pictures["image"][1] if "image" in pictures else None,
+                last_image=pictures["last_image"][1] if "last_image" in pictures else None,
+                negative=negative,
+            )
+            record = self._keep_render(renders.run(self.pipe, args, fps=p.fps), ident, key)
+            self.store.write_file(rel, json.dumps(record, sort_keys=True).encode())
+        return self._render_result(record, cached)
+
+    def _render_image(self, path: str) -> tuple[bytes, Any]:
+        """An input image from the project (never from a hidden suite)."""
+        from PIL import Image
+
+        root = self.workdir.resolve()
+        target = (self.workdir / path).resolve()
+        if not target.is_relative_to(root):
+            raise WspxError(f"{path}: render images come from the project")
+        for hidden in self.config.tests.paths:
+            if target.is_relative_to((self.workdir / hidden).resolve()):
+                raise WspxError(f"{path}: test suites are hidden from tools")
+        if not target.is_file():
+            raise WspxError(f"{path}: no such image in the project")
+        data = target.read_bytes()
+        try:
+            picture = Image.open(io.BytesIO(data)).convert("RGB")
+        except Exception as exc:
+            raise WspxError(f"{path}: not an image ({exc})") from exc
+        return data, picture
+
+    def _keep_render(self, out: Any, ident: dict[str, Any], key: str) -> dict[str, Any]:
+        from wspx.lab import renders
+
+        put = self.store.objects.put
+        frames = out.frames
+        sheet, chosen, (sw, sh) = renders.contact_sheet(frames)
+        record: dict[str, Any] = {
+            **ident,
+            "key": key,
+            "weights": self._weights_label(),
+            "frames": int(frames.shape[0]),
+            "size": [int(frames.shape[2]), int(frames.shape[1])],
+            "fps": out.fps,
+            "finite": out.finite,
+            "stats": out.stats,
+            "sheet": {
+                "oid": put(sheet),
+                "frames": chosen,
+                "size": len(sheet),
+                "width": sw,
+                "height": sh,
+            },
+            "keyframes": [],
+        }
+        if out.video:
+            for index in renders.keyframes(frames):
+                data = renders.png(frames[index])
+                record["keyframes"].append({"frame": index, "oid": put(data), "size": len(data)})
+            video = renders.mp4(frames, out.fps)
+            record["video"] = {"oid": put(video), "size": len(video)}
+        else:
+            data = renders.png(frames[0])
+            record["image"] = {"oid": put(data), "size": len(data)}
+        return record
+
+    def _render_result(self, record: dict[str, Any], cached: bool) -> ToolResult:
+        w, h = record["size"]
+        name = f"render-{record['key'][:8]}"
+        s = record["settings"]
+        what = f"{record['frames']} frames, " if record["frames"] > 1 else ""
+        lines = [
+            f"rendered {record['pipeline']} on {record['weights']} at {record['preset']} "
+            f"({w}×{h}, {what}{s['steps']} steps, guidance {s['guidance']:g}, seed "
+            f"{record['seed']})" + (" · cached" if cached else "")
+        ]
+        stats = record.get("stats") or {}
+        if stats:
+            lines.append(
+                f"motion {stats['motion']:.2f} (mean change between frames, 0-255) · frozen "
+                f"{stats['frozen']:.0%} of frame pairs · flicker {stats['flicker']:.2f}"
+            )
+        if not record["finite"]:
+            lines.append("! the render had NaN or inf values (shown as black)")
+        if stats.get("frozen", 0.0) >= 0.5:
+            lines.append("! most frame pairs are frozen: the video barely moves")
+
+        def attach(meta: dict[str, Any], media_type: str, label: str, caption: str) -> None:
+            item = {"oid": meta["oid"], "media_type": media_type, "name": label}
+            item.update({"size": meta["size"], "caption": caption})
+            if media_type.startswith("image/"):
+                item["width"], item["height"] = meta.get("width", w), meta.get("height", h)
+            self._attachments.append(item)
+
+        if "video" in record:
+            sheet = record["sheet"]
+            attach(
+                sheet,
+                "image/png",
+                f"{name}-sheet.png",
+                f"frames {', '.join(map(str, sheet['frames']))}",
+            )
+            for kf in record["keyframes"]:
+                attach(kf, "image/png", f"{name}-frame{kf['frame']}.png", f"frame {kf['frame']}")
+            attach(record["video"], "video/mp4", f"{name}.mp4", f"{record['fps']} fps")
+            lines.append(
+                f"attached: contact sheet, keyframes {', '.join(str(k['frame']) for k in record['keyframes'])} "
+                f"and the video ({record['video']['size'] / 2**20:.1f} MB)"
+            )
+        else:
+            attach(record["image"], "image/png", f"{name}.png", record["prompt"][:80])
+            lines.append("attached: the image")
+        return ToolResult("\n".join(lines), {k: v for k, v in record.items() if k != "settings"})
+
     def take_attachments(self) -> list[dict[str, Any]]:
         out, self._attachments = self._attachments, []
         return out

@@ -81,7 +81,8 @@ class GoogleProvider:
                 text = o.content
                 inline = []
                 if o.attachments and media is not None:
-                    for p in media.parts(o.attachments, visible):
+                    # function responses take images and PDFs, not video
+                    for p in media.parts(o.attachments, visible, video=False):
                         if p.text:
                             text += "\n" + p.text
                         else:  # multimodal function responses carry the bytes themselves

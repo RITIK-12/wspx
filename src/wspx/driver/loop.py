@@ -134,6 +134,7 @@ class Runner:
             provider=kind if kind in ("anthropic", "openai", "google") else "compat",
             vision=config.vision,
             files=kind in ("anthropic", "openai", "google"),
+            video=kind == "google",
         )
 
     def run(self) -> RunResult:

@@ -103,6 +103,15 @@ def _run(lab: Lab, name: str, a: Any) -> ToolResult:
         return lab.generate(
             prompt_arg(a.prompt), max_tokens=a.max_tokens, temperature=a.temperature, seed=a.seed
         )
+    if name == "render":
+        return lab.render(
+            a.prompt,
+            image=a.image,
+            last_image=a.last_image,
+            negative=a.negative,
+            preset=a.preset,
+            seed=a.seed,
+        )
     if name == "trace":
         return lab.trace(
             prompt_arg(a.prompt),

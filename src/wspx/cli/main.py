@@ -56,6 +56,8 @@ engines_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(engines_app, name="engines")
+media_app = typer.Typer(help="Renders and files tools returned.", no_args_is_help=True)
+app.add_typer(media_app, name="media")
 
 Session = Annotated[
     str | None, typer.Option("--session", "-s", help="Session id (default: the last one used).")
@@ -878,6 +880,71 @@ def generate(
         "generate",
         {"prompt": prompt, "max_tokens": max_tokens, "temperature": temperature, "seed": seed},
     )
+
+
+@app.command()
+def render(
+    prompt: Annotated[str, typer.Argument(help="The scene, the action, the look.")],
+    session: Session = None,
+    image: Annotated[
+        str | None, typer.Option("--image", help="A first image in the project.")
+    ] = None,
+    last_image: Annotated[
+        str | None, typer.Option("--last-image", help="A last image in the project.")
+    ] = None,
+    negative: Annotated[str, typer.Option("--negative")] = "",
+    preset: Annotated[str, typer.Option("--preset", help="loop, final or the project's.")] = "loop",
+    seed: Annotated[int | None, typer.Option("--seed")] = None,
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Save the video, sheet and keyframes here.")
+    ] = None,
+) -> None:
+    """Render a diffusion model's working tree at a preset with a fixed seed."""
+    sid = _session(session)
+    args = {
+        "prompt": prompt,
+        "image": image,
+        "last_image": last_image,
+        "negative": negative,
+        "preset": preset,
+        "seed": seed,
+    }
+    try:
+        control = _control()
+        result = control.tool(sid, "render", {k: v for k, v in args.items() if v is not None})
+    except WspxError as exc:
+        _fail(exc)
+        return
+    typer.echo(result.get("summary", ""))
+    if not result.get("ok", True):
+        raise typer.Exit(1)
+    for item in result.get("attachments") or []:
+        if out is None:
+            typer.echo(f"  {item.get('name')}: `wspx media get {item['oid']}`")
+            continue
+        out.mkdir(parents=True, exist_ok=True)
+        data, _ = control.attachment(sid, item["oid"])
+        (out / str(item.get("name") or item["oid"])).write_bytes(data)
+        typer.echo(f"  wrote {out / str(item.get('name') or item['oid'])}")
+
+
+@media_app.command("get")
+def media_get(
+    oid: Annotated[str, typer.Argument(help="An attachment's object id.")],
+    session: Session = None,
+    out: Annotated[Path | None, typer.Option("--out", "-o")] = None,
+) -> None:
+    """Save a render, image or file a tool returned."""
+    sid = _session(session)
+    try:
+        data, media_type = _control().attachment(sid, oid)
+    except WspxError as exc:
+        _fail(exc)
+        return
+    suffix = {"video/mp4": ".mp4", "image/png": ".png", "image/jpeg": ".jpg"}.get(media_type, "")
+    target = out or Path(oid[:16] + suffix)
+    target.write_bytes(data)
+    typer.echo(f"wrote {target} ({media_type}, {len(data) / 2**20:.1f} MB)")
 
 
 @app.command()

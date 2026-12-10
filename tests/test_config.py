@@ -98,3 +98,15 @@ def test_the_drivers_effort_is_one_of_the_known_levels() -> None:
     assert WspxConfig.from_toml("").driver.effort == "high"
     with pytest.raises(ConfigError, match="effort"):
         WspxConfig.from_toml('[driver]\neffort = "turbo"')
+
+
+def test_render_presets_add_to_the_defaults() -> None:
+    from wspx.config import WspxConfig
+
+    cfg = WspxConfig.from_toml("[render.loop]\nsteps = 4\n\n[render.tiny]\nwidth = 32\n")
+    assert set(cfg.render) == {"loop", "final", "tiny"}
+    assert cfg.render["loop"].steps == 4
+    assert cfg.render["loop"].width == 480
+    assert cfg.render["final"].frames == 81
+    assert cfg.render["tiny"].width == 32
+    assert WspxConfig().render["loop"].frames == 33

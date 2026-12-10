@@ -13,6 +13,7 @@ def test_tools_come_in_groups_map_first() -> None:
         "show",
         "grep",
         "generate",
+        "render",
         "trace",
         "activations",
         "contrast",
@@ -27,7 +28,7 @@ def test_tools_come_in_groups_map_first() -> None:
         "run",
         "jobs",
     ]
-    assert groups == ["map"] + ["inspect"] * 2 + ["probe"] * 6 + ["edit"] * 2 + ["keep"] * 6
+    assert groups == ["map"] + ["inspect"] * 2 + ["probe"] * 7 + ["edit"] * 2 + ["keep"] * 6
 
 
 @pytest.mark.parametrize("export", [mcp_tools, anthropic_tools, openai_tools, gemini_tools])

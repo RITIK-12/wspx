@@ -409,3 +409,48 @@ def test_keys_take_gemini_as_googles_name(monkeypatch: pytest.MonkeyPatch) -> No
     result = runner.invoke(main.app, ["keys", "set", "gemini"], input="k\n")
     assert result.exit_code == 0, result.output
     assert stored == ["google"]
+
+
+def test_render_saves_what_it_returns(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    blobs = {"sha256:v": b"\0\0\0\x18ftypisom", "sha256:s": b"\x89PNG sheet"}
+
+    class Renders(FakeControl):
+        def tool(self, sid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            self.calls.append((sid, name, args))
+            items = [
+                {"oid": "sha256:s", "name": "render-ab-sheet.png", "media_type": "image/png"},
+                {"oid": "sha256:v", "name": "render-ab.mp4", "media_type": "video/mp4"},
+            ]
+            return {"summary": "rendered", "ok": True, "attachments": items}
+
+        def attachment(self, sid: str, oid: str) -> tuple[bytes, str]:
+            return blobs[oid], "video/mp4" if oid == "sha256:v" else "image/png"
+
+    fake = Renders()
+    monkeypatch.setattr(main, "_control", lambda: fake)
+    cli_config.save(cli_config.CliConfig("u", "t", "s_9"))
+    out = tmp_path / "renders"
+    argv = ["render", "a cat waves", "--image", "examples/1.png", "--seed", "2", "--out", str(out)]
+    result = runner.invoke(main.app, argv)
+    assert result.exit_code == 0, result.output
+    assert fake.calls[-1] == (
+        "s_9",
+        "render",
+        {
+            "prompt": "a cat waves",
+            "image": "examples/1.png",
+            "negative": "",
+            "preset": "loop",
+            "seed": 2,
+        },
+    )
+    assert (out / "render-ab.mp4").read_bytes() == blobs["sha256:v"]
+    assert (out / "render-ab-sheet.png").read_bytes() == blobs["sha256:s"]
+    listed = runner.invoke(main.app, ["render", "a cat waves"])
+    assert "render-ab.mp4: `wspx media get sha256:v`" in re.sub(
+        r"\x1b\[[0-9;]*m", "", listed.output
+    )
+    target = tmp_path / "clip.mp4"
+    got = runner.invoke(main.app, ["media", "get", "sha256:v", "-o", str(target)])
+    assert got.exit_code == 0, got.output
+    assert target.read_bytes() == blobs["sha256:v"]

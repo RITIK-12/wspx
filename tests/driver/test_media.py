@@ -150,3 +150,39 @@ def test_each_provider_formats_a_project_tool_its_own_way() -> None:
         ChatProvider("m", name="hf:m", client=object()).format_tool(spec)["function"]["name"]
         == "score"
     )
+
+
+VIDEO = Attachment("sha256:mp4", "video/mp4", "render-ab.mp4", size=2000)
+
+
+def test_video_goes_only_where_the_provider_takes_it() -> None:
+    blobs = {**BLOBS, "sha256:mp4": b"\0\0\0\x18ftypisom"}
+    for provider in ("anthropic", "openai", "compat"):
+        part = Media(blobs.__getitem__, provider=provider).part(VIDEO, True)
+        assert part.text.startswith("[video render-ab.mp4")
+        assert "contact sheet and keyframes" in part.text
+    gemini = Media(blobs.__getitem__, provider="google", video=True)
+    assert gemini.part(VIDEO, True).data == blobs["sha256:mp4"]
+    assert gemini.part(VIDEO, True, video=False).text.startswith("[video")
+    big = Attachment("sha256:mp4", "video/mp4", "big.mp4", size=30 * 2**20)
+    assert "too large" in gemini.part(big, True).text
+    blind = Media(blobs.__getitem__, provider="google", video=True, vision=False)
+    assert blind.part(VIDEO, True).text.startswith("[video")
+
+
+def test_gemini_tool_results_carry_the_sheet_not_the_video() -> None:
+    pytest.importorskip("google.genai")
+    from wspx.driver.providers.google import GoogleProvider
+
+    blobs = {**BLOBS, "sha256:mp4": b"\0\0\0\x18ftypisom"}
+    p = GoogleProvider("gemini-3-pro", client=object())
+    p.media = Media(blobs.__getitem__, provider="google", video=True)
+    out = ToolOutput("c1", "render", "rendered", attachments=[IMG, VIDEO])
+    msgs = [
+        Message("user", text="render it"),
+        Message("assistant", tool_calls=[ToolCall("c1", "render", {"prompt": "a cat"})]),
+        Message("tool", outputs=[out]),
+    ]
+    response = p.contents(msgs)[2].parts[0].function_response
+    assert [x.inline_data.mime_type for x in response.parts] == ["image/png"]
+    assert "[video render-ab.mp4" in response.response["result"]

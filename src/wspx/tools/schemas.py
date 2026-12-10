@@ -142,6 +142,21 @@ class GenerateArgs(_Args):
     seed: int = 0
 
 
+class RenderArgs(_Args):
+    prompt: str = Field(description="What to render: the scene, the action, the look.")
+    image: str | None = Field(
+        None, description="A first image in the project (image-to-video), e.g. examples/1.png."
+    )
+    last_image: str | None = Field(
+        None, description="A last image in the project, for pipelines that take one."
+    )
+    negative: str = Field("", description="A negative prompt (the preset's otherwise).")
+    preset: str = Field(
+        "loop", description="A [render.<name>] preset: loop (fast) or final, or the project's."
+    )
+    seed: int | None = Field(None, description="The noise seed (the preset's otherwise).")
+
+
 class TraceArgs(_Args):
     prompt: Prompt = Field(
         description='Text, token ids, or an image/video prompt ({"messages": [...]} or '
@@ -357,7 +372,7 @@ class RunArgs(_Args):
     page: int = Field(1, ge=1, description="With output: the page, from 1.")
 
 
-JOB_TOOLS = ("test", "compare", "run", "export", "generate", "check", "trace")
+JOB_TOOLS = ("test", "compare", "run", "export", "generate", "check", "trace", "render")
 """Tools a background job may run."""
 
 
@@ -365,9 +380,9 @@ class JobsArgs(_Args):
     action: Literal["start", "status", "collect", "cancel"] = Field(
         description="start a job; status of every job; collect a finished one's result; cancel one"
     )
-    tool: Literal["test", "compare", "run", "export", "generate", "check", "trace"] | None = Field(
-        None, description="For start: the tool to run in the background."
-    )
+    tool: (
+        Literal["test", "compare", "run", "export", "generate", "check", "trace", "render"] | None
+    ) = Field(None, description="For start: the tool to run in the background.")
     args: dict[str, Any] = Field(
         default_factory=dict, description="For start: that tool's arguments, as for a direct call."
     )
@@ -416,6 +431,14 @@ TOOLS: dict[str, ToolSpec] = {
         ),
         # ---- probe: runs the model
         ToolSpec("generate", GenerateArgs, "[probe] Sample from the current working tree."),
+        ToolSpec(
+            "render",
+            RenderArgs,
+            "[probe] Diffusion models: render the working tree at a preset with a fixed seed "
+            "(a prompt, and a first or last image from the project). Returns a contact sheet, "
+            "keyframes and the video, with motion, frozen-frame and flicker numbers; the same "
+            "weights, preset, seed and inputs render once.",
+        ),
         ToolSpec(
             "trace",
             TraceArgs,

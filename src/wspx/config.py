@@ -246,6 +246,29 @@ class PolicySection(_Section):
     protected_branches: list[str] = Field(default_factory=lambda: ["main"])
 
 
+class RenderPreset(_Section):
+    """One named way to render a diffusion model (``render --preset``): what a pipeline
+    does not take (frames, for an image model) is left out of its call."""
+
+    width: int = Field(default=480, ge=16, le=4096)
+    height: int = Field(default=272, ge=16, le=4096)
+    frames: int = Field(default=33, ge=1, le=1025)
+    steps: int = Field(default=20, ge=1, le=500)
+    guidance: float = Field(default=3.5, ge=0)
+    fps: int = Field(default=16, ge=1, le=120)
+    seed: int = 0
+    """The noise seed (``render --seed`` overrides it)."""
+    negative: str = ""
+    """A negative prompt, for pipelines that take one."""
+
+
+def _default_presets() -> dict[str, RenderPreset]:
+    return {
+        "loop": RenderPreset(),
+        "final": RenderPreset(width=832, height=480, frames=81, steps=40),
+    }
+
+
 class WspxConfig(_Section):
     project: ProjectSection = Field(default_factory=ProjectSection)
     model: ModelSection = Field(default_factory=ModelSection)
@@ -255,6 +278,16 @@ class WspxConfig(_Section):
     check: CheckSection = Field(default_factory=CheckSection)
     tests: TestsSection = Field(default_factory=TestsSection)
     policy: PolicySection = Field(default_factory=PolicySection)
+    render: dict[str, RenderPreset] = Field(default_factory=_default_presets)
+    """Named render presets (``[render.loop]``, ``[render.final]``) for diffusion models;
+    a project's own are added to these two."""
+
+    @model_validator(mode="after")
+    def _keep_default_presets(self) -> WspxConfig:
+        missing = {k: v for k, v in _default_presets().items() if k not in self.render}
+        if missing:
+            object.__setattr__(self, "render", {**missing, **self.render})
+        return self
 
     @model_validator(mode="before")
     @classmethod
