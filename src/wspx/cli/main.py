@@ -1591,22 +1591,23 @@ def engines_remove(name: Annotated[str, typer.Argument(help="e.g. vllm-cuda")]) 
 
 
 def _doctor_endpoints() -> None:
-    """Whether each local open-model endpoint (`wspx keys set compat:<name>`) answers, and
-    with which models."""
+    """Whether each local open-model endpoint (`wspx keys set compat:<name>`) answers, with
+    which models, and whether each can lead: it calls a tool, and its context holds wspx's."""
     import httpx
 
-    from wspx import local_keys
+    from wspx import leaders, local_keys
 
     for name, (where, key) in sorted(local_keys.compat().items()):
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            r = httpx.get(where.rstrip("/") + "/models", headers=headers, timeout=3)
-            r.raise_for_status()
-            ids = [str(m.get("id")) for m in r.json().get("data", []) if isinstance(m, dict)]
+            ids, checks = leaders.check_endpoint(where, key)
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
             typer.echo(f"compat:{name}: {where} did not answer ({type(exc).__name__})")
             continue
         typer.echo(f"compat:{name}: {where}, serving {', '.join(ids) or 'no models'}")
+        for check in checks:
+            typer.echo(f"  {'ok ' if check.ok else '!  '}{check.describe()}")
+        if len(ids) > len(checks):
+            typer.echo(f"  (the first {len(checks)} of {len(ids)} models checked)")
 
 
 @app.command()
