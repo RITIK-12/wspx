@@ -382,6 +382,10 @@ class ProcessBackend(LocalBackend):
             args.append("--trust-remote-code")
         if record.engine == "hf":
             args += ["--engine", "hf"]
+        from wspx.control.local import leader_is_local
+
+        if leader_is_local(record.driver):
+            args.append("--local-leader")  # the lab checks the model fits beside it
         (root / "work").mkdir()
         log_path = root / "lab.log"
         log = log_path.open("wb")

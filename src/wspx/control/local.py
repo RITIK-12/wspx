@@ -12,12 +12,14 @@ driver or the project runs in the lab) are off unless ``allow_run``.
 from __future__ import annotations
 
 import contextlib
+import os
 import secrets
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from wspx import local_keys
 from wspx.auth import new_secret
@@ -30,6 +32,20 @@ HOST = "127.0.0.1"
 
 RUN_TOOLS = ("run",)
 """Turned off for a local driver unless ``allow_run``."""
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def leader_is_local(driver: str | None) -> bool:
+    """Whether a session's leader is a model server on this machine (an
+    ``openai-compatible`` endpoint on loopback, such as Ollama or LM Studio): it shares the
+    machine's memory with the session's lab."""
+    if not driver or not driver.startswith("openai-compatible:"):
+        return False
+    name = driver.split(":", 1)[1].split("#", 1)[0].lower()
+    url = os.environ.get(f"WSPX_COMPAT_{name.upper()}_URL") or local_keys.compat_urls().get(
+        name, ""
+    )
+    return (urlparse(url).hostname or "") in LOOPBACK
 
 
 def local_stack(

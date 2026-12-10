@@ -405,6 +405,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--engine", choices=("auto", "hf"), default="auto", help="hf: transformers generates"
     )
+    parser.add_argument(
+        "--local-leader",
+        action="store_true",
+        help="the session's leader is a model server on this machine (a local lab)",
+    )
     args = parser.parse_args(argv)
 
     import uvicorn
@@ -419,6 +424,17 @@ def main(argv: list[str] | None = None) -> None:
     config = WspxConfig.discover(workdir)
     if args.engine == "hf":  # as a cloud session gets the lab image without vLLM
         config = config.model_copy(update={"lab": config.lab.model_copy(update={"engine": "hf"})})
+    fit = ""
+    if args.host == "127.0.0.1":  # a local lab shares the machine with everything on it
+        fit = fit_warning(
+            args.model,
+            revision=args.revision,
+            local_only=not args.download,
+            device=config.lab.device,
+            local_leader=args.local_leader,
+        )
+        if fit:
+            print(f"wspx lab: {fit}", file=sys.stderr, flush=True)
     lab = open_lab(
         store,
         model=args.model,
@@ -432,6 +448,8 @@ def main(argv: list[str] | None = None) -> None:
         local_only=not args.download,
         scratch=bool(args.snapshot),
     )
+    if fit:
+        lab.engine.notes.append(fit)
     server = LabServer(lab, lease_s=args.lease, token=os.environ.get("WSPX_LAB_TOKEN"))
     if args.host == "127.0.0.1":  # a lab on the user's own machine has its network
         server.network = "this machine's own (a local lab)"
@@ -440,6 +458,44 @@ def main(argv: list[str] | None = None) -> None:
         print(f"wspx lab: outbound network {server.network}", file=sys.stderr, flush=True)
     server.watchdog()
     uvicorn.run(server.app(), host=args.host, port=args.port, log_level="warning")
+
+
+FIT_HEADROOM = 1.2
+"""What a model needs beyond its weights to run (activations, caches), as a share of them."""
+
+
+def fit_warning(
+    model: str,
+    *,
+    revision: str | None = None,
+    local_only: bool = True,
+    device: str | None = None,
+    local_leader: bool = False,
+) -> str:
+    """A warning when the model's weights will not fit in what the lab's device has free
+    now (with a leader's model server on this machine already loaded), else ``""``."""
+    from wspx.lab import devices
+    from wspx.lab.loader import resolve_source
+
+    try:
+        path = resolve_source(model, revision=revision, local_only=local_only)
+    except Exception:  # the load reports a model it cannot find
+        return ""
+    files = list(path.rglob("*.safetensors")) or list(path.rglob("*.bin"))
+    need = sum(f.stat().st_size for f in files)
+    where = devices.default(device)
+    free = devices.free_memory(where)
+    if not need or free is None or need * FIT_HEADROOM <= free:
+        return ""
+    place = "the GPU has" if where.startswith("cuda") else "this machine has"
+    text = f"the model's weights are {need / 2**30:.1f} GB and {place} {free / 2**30:.1f} GB free"
+    if local_leader:
+        return (
+            f"{text} beside the leader's model server: the lab may run out of memory. Use a "
+            "smaller (quantized) leader model, or a frontier API as the leader (anthropic:, "
+            "openai: or google:)"
+        )
+    return f"{text}: the lab may run out of memory"
 
 
 def open_lab(

@@ -53,6 +53,19 @@ def device_map(override: str | None = None) -> str | None:
     return where
 
 
+def free_memory(where: str) -> int | None:
+    """Bytes free now for a model on ``where``: every CUDA GPU's free memory together (a
+    model spreads over them), else the machine's available memory (Apple GPUs share it with
+    the CPU); ``None`` when it cannot be read."""
+    if where.startswith("cuda") and torch.cuda.is_available():
+        return sum(int(torch.cuda.mem_get_info(i)[0]) for i in range(torch.cuda.device_count()))
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return int(psutil.virtual_memory().available)
+
+
 def empty_cache() -> None:
     """Give back what torch's allocator keeps cached on the GPU."""
     if torch.cuda.is_available():

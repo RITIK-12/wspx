@@ -141,10 +141,17 @@ class TestProcessBackend:
         from wspx.control.backend import ProcessBackend
 
         monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-reach-the-lab")
+        monkeypatch.setenv("WSPX_COMPAT_OLLAMA_URL", "http://127.0.0.1:11434/v1")
         path = tiny_checkpoint(tmp_path / "m")
         store = Store(tmp_path / "store")
         backend = ProcessBackend(store.root, ready_timeout=180)
-        record = SessionRecord(id="s_proc", model=str(path), dtype="float32", engine="hf")
+        record = SessionRecord(
+            id="s_proc",
+            model=str(path),
+            dtype="float32",
+            engine="hf",
+            driver="openai-compatible:ollama#qwen3:8b",  # a leader on this machine
+        )
         lab = backend.start_lab(record)
         try:
             result = lab.call("arch", {}, "c_1", {})
@@ -165,6 +172,86 @@ class TestProcessBackend:
         record = SessionRecord(id="s_bad", model=str(tmp_path / "missing"), engine="hf")
         with pytest.raises(RuntimeError, match="lab exited while loading"):
             backend.start_lab(record)
+
+
+class TestLocalLeader:
+    @pytest.mark.parametrize(
+        ("driver", "url", "local"),
+        [
+            ("openai-compatible:ollama#qwen3:8b", "http://127.0.0.1:11434/v1", True),
+            ("openai-compatible:lmstudio#m", "http://localhost:1234/v1", True),
+            ("openai-compatible:box#m", "https://box.example.com/v1", False),
+            ("anthropic:claude-opus-5-5", "http://127.0.0.1:1/v1", False),
+            (None, "", False),
+        ],
+    )
+    def test_which_leaders_share_the_machine(
+        self, monkeypatch: pytest.MonkeyPatch, driver: str | None, url: str, local: bool
+    ) -> None:
+        from wspx import local_keys
+        from wspx.control.local import leader_is_local
+
+        monkeypatch.setattr(local_keys, "compat_urls", lambda: {})
+        if driver and driver.startswith("openai-compatible:"):
+            name = driver.split(":", 1)[1].split("#", 1)[0]
+            monkeypatch.setenv(f"WSPX_COMPAT_{name.upper()}_URL", url)
+        assert leader_is_local(driver) is local
+
+    def test_an_endpoint_from_wspx_keys_counts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from wspx import local_keys
+        from wspx.control.local import leader_is_local
+
+        monkeypatch.delenv("WSPX_COMPAT_OLLAMA_URL", raising=False)
+        monkeypatch.setattr(local_keys, "compat_urls", lambda: {"ollama": "http://[::1]:11434"})
+        assert leader_is_local("openai-compatible:ollama#qwen3:8b")
+
+    def test_the_lab_is_told(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import subprocess
+
+        from wspx.control import backend as backend_module
+
+        seen: list[list[str]] = []
+
+        class Exited:
+            pid = -1
+
+            def poll(self) -> int:
+                return 1
+
+        def popen(args: list[str], **_: Any) -> Exited:
+            seen.append(args)
+            return Exited()
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
+        monkeypatch.setenv("WSPX_COMPAT_OLLAMA_URL", "http://127.0.0.1:11434/v1")
+        backend = backend_module.ProcessBackend(tmp_path / "store")
+        for driver in ("openai-compatible:ollama#m", "anthropic:claude-opus-5-5"):
+            record = SessionRecord(id="s_x", model="m", driver=driver)
+            with pytest.raises(RuntimeError, match="lab exited while loading"):
+                backend.start_lab(record)
+        assert "--local-leader" in seen[0]
+        assert "--local-leader" not in seen[1]
+
+    def test_a_model_that_will_not_fit_is_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from wspx.lab import devices
+        from wspx.lab.server import fit_warning
+
+        folder = tmp_path / "m"
+        (folder / "transformer").mkdir(parents=True)
+        (folder / "transformer" / "a.safetensors").write_bytes(b"x" * 3 * 2**20)
+        (folder / "b.safetensors").write_bytes(b"x" * 2**20)
+        monkeypatch.setattr(devices, "free_memory", lambda where: 2**20)
+        text = fit_warning(str(folder), device="cpu", local_leader=True)
+        assert text.startswith("the model's weights are 0.0 GB and this machine has 0.0 GB free")
+        assert "Use a smaller (quantized) leader model, or a frontier API" in text
+        assert fit_warning(str(folder), device="cpu").endswith("the lab may run out of memory")
+        monkeypatch.setattr(devices, "free_memory", lambda where: 2**30)
+        assert fit_warning(str(folder), device="cpu", local_leader=True) == ""
+        monkeypatch.setattr(devices, "free_memory", lambda where: None)
+        assert fit_warning(str(folder), device="cpu", local_leader=True) == ""
+        assert fit_warning(str(tmp_path / "missing"), device="cpu") == ""
 
 
 def test_lab_env_keeps_secrets_out(monkeypatch: pytest.MonkeyPatch) -> None:

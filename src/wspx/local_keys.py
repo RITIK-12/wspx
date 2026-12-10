@@ -151,6 +151,11 @@ def compat() -> dict[str, tuple[str, str | None]]:
     }
 
 
+def compat_urls() -> dict[str, str]:
+    """Named endpoints' URLs, without reading their keys."""
+    return _read()
+
+
 def _read() -> dict[str, str]:
     path = _compat_file()
     if not path.is_file():

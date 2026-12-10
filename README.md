@@ -45,7 +45,9 @@ machine. `wspx engines list` shows the vLLM build that fits it (CUDA, ROCm, the
 CPU build or vLLM-Metal on Apple silicon), and vLLM-Omni for diffusion models on
 Linux GPUs, and `wspx engines install` installs them; elsewhere transformers
 generates and Diffusers renders. Locally, drivers cannot use `run` or
-project tools unless you start with `--allow-run`. `wspx use local` and
+project tools unless you start with `--allow-run`, and a lab whose model will not
+fit beside a leader served on this machine (Ollama, LM Studio) says so as it
+starts. `wspx use local` and
 `wspx use cloud` switch the CLI between the two.
 
 ## Projects
