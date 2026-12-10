@@ -366,6 +366,32 @@ def test_transplant_from_base_restores_exactly(tmp_path: Path) -> None:
     assert tensor_hash(lab.model.get_parameter("model.layers.1.mlp.down_proj.weight")) == base
 
 
+def test_transplant_from_base_restores_a_bf16_tensor_exactly(tmp_path: Path) -> None:
+    # it subtracted the rounded live weight from the base, so the bf16 rounding of the
+    # edits stayed: Wan2.2's restored layer was 0.16% off its base and diff still showed it
+    from tests.lab.test_session import tiny_llama
+    from wspx.lab.sdk import open_lab
+    from wspx.lab.tensors import tensor_hash
+
+    lab = open_lab(tiny_llama().to(torch.bfloat16), store=tmp_path / "s", workdir=tmp_path)
+    name = "model.layers.1.mlp.down_proj.weight"
+    base = tensor_hash(lab.model.get_parameter(name))
+    rows, cols = lab.model.get_parameter(name).shape
+    gen = torch.Generator().manual_seed(0)
+    lab.edit.fit_write(
+        "L1.mlp.down",
+        inputs=torch.randn(3, cols, generator=gen),
+        outputs=torch.randn(3, rows, generator=gen),
+    )
+    lab.edit.scale("L1.mlp.down", factor=1.37)
+    lab.commit("two edits")
+    lab.edit.transplant("L1.mlp.down")
+    assert tensor_hash(lab.model.get_parameter(name)) == base
+    diff = lab.diff("base").summary
+    assert "0 tensor(s) differ" in diff
+    assert "patched but no net change" in diff
+
+
 def test_bake_steer_takes_a_block_name(tmp_path: Path) -> None:
     from tests.lab.test_session import tiny_llama
     from wspx.lab.sdk import open_lab

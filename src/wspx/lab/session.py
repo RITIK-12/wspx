@@ -2958,8 +2958,10 @@ class Lab:
         )
 
     def _effective(self, name: str, state: TreeState) -> torch.Tensor:
-        """What ``name`` computes with under ``state``, in float32, adapter patches included."""
-        weight = self.tree.materialize_state(name, state, dtype=torch.float32)
+        """What ``name`` computes with under ``state``, in float32, adapter patches included:
+        merged edits rounded to the stored dtype, as the model holds them (a bf16 tensor
+        restored to its base is the base again, though its unrounded sum is off by an ulp)."""
+        weight = self.tree.materialize_state(name, state).float()
         side = [self.tree.delta(o) for o in state.adapter.get(name, ())]
         return materialize(weight, side, dtype=torch.float32) if side else weight
 

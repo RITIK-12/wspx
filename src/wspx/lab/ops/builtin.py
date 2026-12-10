@@ -308,7 +308,9 @@ def rank_one_write(
 def transplant(ctx: OpContext, targets: Any, *, source: str = "base") -> list[TensorDelta]:
     """Copy the selected weights from ``source``: ``"base"`` (the unedited model) or a loaded model.
 
-    From ``"base"`` this restores a region exactly, whatever edits are applied.
+    From ``"base"`` this restores a region exactly as stored (bf16, fp16), whatever edits
+    are applied; a float32 tensor whose edits were far larger than its values can keep an
+    error of one float32 rounding step.
     """
     if source == "base":
         return _restore_base(ctx, targets)
@@ -334,18 +336,7 @@ def transplant(ctx: OpContext, targets: Any, *, source: str = "base") -> list[Te
             raise PatchError(
                 f"{target.address}: shape {tuple(src.shape)} in {source}, {tuple(cur.shape)} here"
             )
-        out.append(
-            patch.dense(
-                target.param,
-                tuple(ctx.ir.params[target.param].shape),
-                ctx.base_hash(target.param),
-                src.to(cur.device) - cur,
-                index=index,
-                kind="set",
-                op="transplant",
-                source=source,
-            )
-        )
+        out.append(_set_to(ctx, target.param, index, src, source=source, compact=False))
     return out
 
 
@@ -357,21 +348,44 @@ def _restore_base(ctx: OpContext, targets: Any) -> list[TensorDelta]:
         src = select(ctx.tree.base(target.param).detach().float(), index).to(cur.device)
         if torch.equal(src, cur):
             continue
-        out.append(
-            patch.compact(
-                patch.dense(
-                    target.param,
-                    tuple(ctx.ir.params[target.param].shape),
-                    ctx.base_hash(target.param),
-                    src - cur,
-                    index=index,
-                    kind="set",
-                    op="transplant",
-                    source="base",
-                )
-            )
-        )
+        out.append(_set_to(ctx, target.param, index, src, source="base", compact=True))
     return out
+
+
+def _set_to(
+    ctx: OpContext, name: str, index: Any, values: torch.Tensor, *, source: str, compact: bool
+) -> TensorDelta:
+    """The delta that makes ``name[index]`` hold ``values`` as stored (rounded to its dtype).
+
+    The tree stores ``cast(fp32(base) + Σ Δ)``, so the delta is taken against that unrounded
+    sum, not the rounded live weight: from the live bf16 weight, its rounding error stayed
+    in the result (a base restored to within 0.2%, seen on Wan2.2). The sum's own float32
+    rounding can still miss by an ulp; the miss is added back while that changes anything."""
+    shape = tuple(ctx.ir.params[name].shape)
+    unrounded = select(ctx.tree.preview(name, [], dtype=torch.float32), index)
+    want = values.to(unrounded.device)
+    stored = select(ctx.tree.preview(name, [], dtype=None), index)
+    want_stored = want.to(stored.dtype).float()
+    diff = want - unrounded
+    for _ in range(4):
+        delta = patch.dense(
+            name,
+            shape,
+            ctx.base_hash(name),
+            diff,
+            index=index,
+            kind="set",
+            op="transplant",
+            source=source,
+        )
+        if compact:
+            delta = patch.compact(delta)
+        got = select(ctx.tree.preview(name, [delta]), index).float().to(want.device)
+        miss = want_stored - got
+        if not bool(miss.any()):
+            break
+        diff = diff + miss
+    return delta
 
 
 def _block(at: int | str) -> int:
