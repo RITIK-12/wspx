@@ -18,6 +18,7 @@ import torch
 
 from wspx.config import WspxConfig
 from wspx.errors import WspxError
+from wspx.lab.diffusion import ir_kwargs, pipe_of
 from wspx.lab.ir.capture import build_ir
 from wspx.lab.ir.model_ir import ModelIR
 from wspx.lab.media import probe_inputs
@@ -119,10 +120,10 @@ def open_lab(
     if ir is None:
         ir = build_ir(
             module,
-            example_inputs=example_inputs,
             fingerprint=fingerprint,
             hash_params=hashes is None,
             vision_inputs=probe_inputs(processor, next(module.parameters()).device),
+            **{"example_inputs": example_inputs, **ir_kwargs(module)},
         )
         _save_ir(st, ir)
     return Lab(
@@ -137,6 +138,7 @@ def open_lab(
         workdir=Path(workdir) if workdir else None,
         processor=processor,
         source_dir=source_dir,
+        pipeline=pipe_of(module),
     )
 
 

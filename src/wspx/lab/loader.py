@@ -24,6 +24,7 @@ from typing import Any
 import torch
 
 from wspx.errors import ModelLoadError
+from wspx.lab import diffusion
 
 DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 
@@ -50,6 +51,21 @@ class Loaded:
             tensor: torch.Tensor = fh.get_tensor(key)
         dtype = dict(self.model.named_parameters())[name].dtype
         return tensor.to(dtype)
+
+
+def _load_pipeline(
+    path: Path, source: str, revision: str | None, *, dtype: str, device: str | None
+) -> Loaded:
+    """A Diffusers pipeline as one module (:mod:`wspx.lab.diffusion`)."""
+    from wspx.lab import devices
+
+    torch_dtype = DTYPES.get(dtype, torch.bfloat16)
+    target = devices.default(device)
+    torch_dtype = devices.supported_dtype(torch_dtype, target)
+    loaded = diffusion.load_pipeline(path, dtype=torch_dtype, device=target)
+    return Loaded(
+        loaded.pipeline, None, fingerprint(path, source, revision), source, path, loaded.readable
+    )
 
 
 def resolve_source(source: str, *, revision: str | None = None, local_only: bool = False) -> Path:
@@ -100,6 +116,8 @@ def load_hf(
     from wspx.lab import devices
 
     path = resolve_source(source, revision=revision, local_only=local_only)
+    if diffusion.is_pipeline(path):
+        return _load_pipeline(path, source, revision, dtype=dtype, device=device)
     config = AutoConfig.from_pretrained(str(path), trust_remote_code=trust_remote_code)
     where = devices.device_map(device)
     torch_dtype: Any = DTYPES.get(dtype, "auto")

@@ -460,6 +460,7 @@ def open_lab(
     ones (``wspx serve``) share, so both get the processor, the checkpoint folder, the
     ``[lab]`` engine and the model's attention and experts settings."""
     from wspx.config import WspxConfig
+    from wspx.lab.diffusion import ir_kwargs, pipe_of
     from wspx.lab.ir.capture import build_ir
     from wspx.lab.loader import load_hf
     from wspx.lab.media import probe_inputs
@@ -496,6 +497,7 @@ def open_lab(
             fingerprint=loaded.fingerprint,
             hash_params=False,
             vision_inputs=probe_inputs(loaded.processor, device_of(loaded.model)),
+            **ir_kwargs(loaded.model),
         )
         _save_ir(store, ir)
     lab = Lab(
@@ -513,7 +515,10 @@ def open_lab(
         source_dir=loaded.path,
         weights=weights,
         served=served,
+        pipeline=pipe_of(loaded.model),
     )
+    if lab.pipe is not None:
+        why_not = ""  # the Diffusers engine renders it: nothing to explain
     if engine_plan is not None and loaded.path is not None:
         try:
             lab.engine = _start_vllm(lab, loaded, config, engine_plan, on_disk, sizes, args)
@@ -571,11 +576,17 @@ def _plan_engines(config: Any, args: Any) -> tuple[Any, str, tuple[int, int, int
     if config.lab.engine == "hf":
         return None, "", (0, 0, 0), 0
     from wspx.errors import WspxError
+    from wspx.lab.diffusion import is_pipeline
     from wspx.lab.engines.vllm import can_serve
     from wspx.lab.engines.vllm import plan as plan_engine
     from wspx.lab.loader import float_sizes, resolve_source
 
     path = resolve_source(args.model, revision=args.revision, local_only=args.local_only)
+    if is_pipeline(path):
+        why = "Diffusers renders diffusion pipelines here"
+        if config.lab.engine == "vllm":
+            raise WspxError(f"engine = 'vllm' cannot serve {args.model}: {why}")
+        return None, why, (0, 0, 0), 0
     if config.lab.engine == "auto":
         ok, why = can_serve(path)
         if not ok:

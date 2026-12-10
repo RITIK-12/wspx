@@ -24,6 +24,17 @@ def test_deps_for_takes_base_plus_one_extra(quote: str) -> None:
     ]
     assert cloud._deps_for(requires, "lab") == ["httpx>=0.28", "torch>=2.15"]
     assert cloud._deps_for(requires, "control") == ["httpx>=0.28", "fastapi>=0.165"]
+    assert cloud._deps_for(requires, ("lab", "control")) == [
+        "httpx>=0.28",
+        "torch>=2.15",
+        "fastapi>=0.165",
+    ]
+
+
+def test_the_lab_image_loads_diffusers_pipelines() -> None:
+    deps = cloud._deps_for(cloud._source_requires() or [], cloud.LAB_EXTRAS)
+    assert any(d.startswith("diffusers") for d in deps)
+    assert any(d.startswith("transformers") for d in deps)
 
 
 def test_installed_metadata_gives_each_role_its_extras() -> None:

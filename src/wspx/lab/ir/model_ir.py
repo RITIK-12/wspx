@@ -515,6 +515,7 @@ class ModelIR:
             f"{', '.join(dtypes)}{width}",
             f"fingerprint {self.fingerprint[:23]}…",
         ]
+        lines.extend(self._render_pipeline())
         stack = st.get("stack")
         if stack:
             lines.extend(self._render_stack(stack))
@@ -562,6 +563,32 @@ class ModelIR:
         if config and self.render_config():
             lines.append(self.render_config())
         return "\n".join(lines)
+
+    def _render_pipeline(self) -> list[str]:
+        """A diffusion pipeline's components (:mod:`wspx.lab.diffusion`)."""
+        info = self.structure.get("pipeline")
+        if not info:
+            return []
+        main, *others = info["denoisers"]
+        parts = ", ".join(
+            f"{name} {cls} ({_human(int(size))})"
+            for name, (cls, size) in info["components"].items()
+        )
+        lines = [f"{info['pipeline']} · components: {parts}"]
+        denoise = f"denoisers: {main} (bare keys)"
+        if others:
+            denoise += ", " + ", ".join(f"{o} ({o}:L<n>…)" for o in others)
+        if info.get("boundary_ratio") is not None:
+            denoise += (
+                f" · {others[0] if others else main} takes over below timestep "
+                f"{info['boundary_ratio'] * 1000:.0f} of 1000"
+            )
+        lines.append(denoise)
+        lines.append(
+            "other components' keys carry their name: vae:decoder.conv_in, "
+            "text_encoder:<parameter name>"
+        )
+        return lines
 
     def render_config(self, limit: int = CONFIG_CHARS) -> str:
         """The model config as one line, at most ``limit`` characters."""

@@ -85,10 +85,12 @@ lab = [
     "transformers>=5.24",
     "uvicorn>=0.54",
 ]
+# Diffusion pipelines (a folder or repo with model_index.json), such as Wan2.2.
+diffusion = ["diffusers>=0.43", "ftfy>=6"]
 # Local mode keeps provider keys in the OS keychain (`wspx keys set` after `wspx up`).
 local = ["keyring>=25"]
 peft = ["peft>=0.22"]
-all = ["wspx[control,driver,gateway,lab,local,peft]"]
+all = ["wspx[control,diffusion,driver,gateway,lab,local,peft]"]
 
 [project.scripts]
 wspx = "wspx.cli.main:app"

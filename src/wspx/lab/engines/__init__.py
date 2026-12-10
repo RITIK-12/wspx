@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 
 import torch
 
+from wspx.errors import WspxError
 from wspx.lab import analysis
 from wspx.lab.offload import device_of
 from wspx.lab.text import Prompt, Text
@@ -171,6 +172,29 @@ class Engine:
 
     def close(self) -> None:
         return None
+
+
+@dataclass
+class DiffusersEngine(Engine):
+    """Rendering on the Diffusers pipeline itself (a diffusion model): it holds the lab's own
+    modules, so it renders the working tree's weights. Text generation does not apply."""
+
+    pipe: Any = None
+    name: str = "diffusers"
+
+    def generate_scored(self, text: Text, prompts: Sequence[Prompt], **_: Any) -> Rows:
+        raise WspxError(
+            "a diffusion model renders images and video: use render (generate is for "
+            "language models)"
+        )
+
+    def provenance(self) -> dict[str, Any]:
+        import diffusers
+
+        return {**super().provenance(), "engine": self.name, "diffusers": diffusers.__version__}
+
+    def label(self) -> str:
+        return "Diffusers"
 
 
 def item_seed(seed: int, prompt: Any) -> int:

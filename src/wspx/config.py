@@ -224,6 +224,9 @@ class CheckSection(_Section):
     """A relative norm change above this is a warning (W201); below it, check reports the
     number only. What an edit does to the model is measured on the canary (W301)."""
     max_canary_kl: float = Field(default=0.10, gt=0)
+    max_denoiser_rel: float = Field(default=0.10, gt=0)
+    """A diffusion model's canary: the predicted noise's relative change against the base on
+    the recorded denoiser calls (W304 above this)."""
     subulp_error_at: float = Field(default=0.5, gt=0, le=1)
     warn_dense_fraction: float = Field(default=0.05, gt=0, le=1)
     max_ppl_increase: float = Field(default=0.10, gt=0)

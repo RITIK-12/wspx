@@ -146,6 +146,7 @@ class Code(StrEnum):
     CANARY_KL = "W301"
     PERPLEXITY = "W302"
     DEGENERATE_OUTPUT = "W303"
+    DENOISER_DRIFT = "W304"
 
 
 def diag(

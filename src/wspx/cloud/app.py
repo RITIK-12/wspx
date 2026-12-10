@@ -88,17 +88,18 @@ def _source_requires() -> list[str] | None:
     return None
 
 
-def _deps_for(requires: list[str], extra: str) -> list[str]:
-    """The base requirements plus one extra's, markers stripped (images are all Linux).
+def _deps_for(requires: list[str], extra: str | tuple[str, ...]) -> list[str]:
+    """The base requirements plus the extras', markers stripped (images are all Linux).
 
     Metadata writers quote the marker either way (``extra == 'lab'`` from
     hatchling), so the extra is parsed rather than string-matched.
     """
+    extras = (extra,) if isinstance(extra, str) else extra
     deps = []
     for req in requires:
         spec, _, marker = req.partition(";")
         match = _EXTRA_MARKER.search(marker)
-        if match is None or match.group(1) == extra:
+        if (match is None or match.group(1) in extras) and spec.strip() not in deps:
             deps.append(spec.strip())
     return deps
 
@@ -110,7 +111,7 @@ def _cli_packages() -> list[str]:
 
 
 def _image(
-    extra: str,
+    extra: str | tuple[str, ...],
     *,
     below: Callable[[modal.Image], modal.Image] | None = None,
     base: modal.Image | None = None,
@@ -146,7 +147,9 @@ cli_driver_image = _image(
     .run_commands("npm install -g " + " ".join(_cli_packages())),
 )
 """The driver image with the agent CLIs (Claude Code, Codex, Gemini CLI) at pinned versions."""
-lab_image = _image("lab")
+LAB_EXTRAS = ("lab", "diffusion")
+"""A lab loads language models and Diffusers pipelines alike."""
+lab_image = _image(LAB_EXTRAS)
 VLLM_COMMIT = "47c0f890d6086aa360dafa2c0e07f15e1f94ba87"
 VLLM_WHEEL = (
     f"https://wheels.vllm.ai/{VLLM_COMMIT}/"
@@ -164,7 +167,7 @@ ARCHS = (
 )
 """The architectures this vLLM serves, recorded once (``[lab] engine = "auto"`` reads it)."""
 vllm_lab_image = _image(
-    "lab",
+    LAB_EXTRAS,
     below=lambda image: (
         image.run_commands(
             "python -m venv /opt/vllm",
@@ -250,8 +253,8 @@ def download(model: str, revision: str | None = None) -> str:
     from huggingface_hub import snapshot_download
 
     target = Path("/models") / (model.replace("/", "--") + (f"@{revision}" if revision else ""))
-    if not (target / "config.json").exists():
-        snapshot_download(
+    if not (target / "config.json").exists() and not (target / "model_index.json").exists():
+        snapshot_download(  # a Diffusers pipeline keeps its config in model_index.json
             model,
             revision=revision,
             local_dir=str(target),

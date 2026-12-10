@@ -12,7 +12,7 @@ that never appears in a graph is reported as unexercised and gets no guessed rol
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -41,13 +41,15 @@ def build_ir(
     seed: int = 0,
     hash_params: bool = True,
     vision_inputs: Mapping[str, Any] | None = None,
+    rename: Callable[[dict[str, Any]], None] | None = None,
 ) -> ModelIR:
     """Capture ``model`` and derive its IR.
 
     ``example_inputs`` (a tuple of positional args or a dict of keyword args) is
     required for models that are neither causal LMs nor Hugging Face vision models.
     ``vision_inputs`` are a vision-language model's processed image prompt (see
-    ``media.probe_inputs``).
+    ``media.probe_inputs``). ``rename`` rewrites the structure's keys before roles are made
+    from them (a diffusion pipeline's components, :mod:`wspx.lab.diffusion`).
     """
     model.eval()
     params, canonical = _param_table(model)
@@ -140,6 +142,8 @@ def build_ir(
         fallback_unembed=traced.unembed,
         fact_graphs={"vision": vision_graph} if vision_graph is not None else None,
     )
+    if rename is not None:
+        rename(structure)
     semantics = structural_semantics(traced, structure, params)
 
     coverage: dict[str, Coverage] = {}

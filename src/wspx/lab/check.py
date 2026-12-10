@@ -493,6 +493,36 @@ def degenerate_reasons(tokens: list[int], *, eos: int | None = None) -> list[str
     return reasons
 
 
+def denoiser_report(canary: Any, cfg: CheckSection) -> Report:
+    """The smoke level for a diffusion model (:func:`wspx.lab.diffusion.canary`)."""
+    stats: dict[str, Any] = {"denoiser_rel": canary.rel}
+    stats.update({f"denoiser_rel.{k}": v for k, v in canary.per_denoiser.items()})
+    report = Report(levels=["smoke"], stats=stats)
+    if not canary.finite:
+        report.diagnostics.append(
+            diag(
+                Code.NON_FINITE,
+                "the edited denoiser predicts NaN or inf on the canary",
+                fixes=[Fix(title="lower the strength"), Fix(title="vcs discard")],
+            )
+        )
+    elif canary.rel > cfg.max_denoiser_rel:
+        worst = max(canary.per_denoiser, key=lambda k: canary.per_denoiser[k])
+        report.diagnostics.append(
+            diag(
+                Code.DENOISER_DRIFT,
+                f"denoiser canary vs base {canary.rel:.3f} > {cfg.max_denoiser_rel} "
+                f"(most in {worst}: {canary.per_denoiser[worst]:.3f})",
+                fixes=[
+                    Fix(title="lower the strength"),
+                    Fix(title="narrow the edit to fewer units, layers or steps"),
+                    Fix(title="render a fixed seed against the base to see what changed"),
+                ],
+            )
+        )
+    return report
+
+
 def smoke_report(metrics: SmokeMetrics, cfg: CheckSection) -> Report:
     report = Report(levels=["smoke"], stats={"canary_kl": metrics.kl})
     add = report.diagnostics.append

@@ -680,6 +680,8 @@ def apply_patch(base: Path, patch_dir: Path, out: Path) -> dict[str, Any]:
     from safetensors.torch import load_file
 
     manifest = json.loads((patch_dir / MANIFEST).read_text())
+    if manifest.get("format") == PIPELINE_PATCH_FORMAT:
+        return _apply_pipeline_patch(base, patch_dir, out, manifest)
     if manifest.get("format") != PATCH_FORMAT:
         raise WspxError(f"{patch_dir}: not a wspx patch ({manifest.get('format')})")
     src = checkpoint.read_source(base)
@@ -732,3 +734,146 @@ def apply_patch(base: Path, patch_dir: Path, out: Path) -> dict[str, Any]:
             data["weight_map"].update(dict.fromkeys(new_only, "patch-extra.safetensors"))
             index.write_text(json.dumps(data, indent=2))
     return {"path": str(out), "tensors": checked + len(new_only), "shards": len(touched)}
+
+
+# --------------------------------------------------------------------------- diffusion pipelines
+
+PIPELINE_PATCH_FORMAT = "wspx.pipeline-patch/1"
+"""A patch of a Diffusers pipeline: one wspx patch per component folder that changed."""
+
+
+class _Prefixed(Mapping[str, torch.Tensor]):
+    """A component's view of the pipeline's weights, under the component's own names."""
+
+    def __init__(self, weights: Mapping[str, torch.Tensor], prefix: str) -> None:
+        self.weights = weights
+        self.prefix = prefix
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        return self.weights[self.prefix + name]
+
+    def __iter__(self) -> Iterator[str]:
+        n = len(self.prefix)
+        return (k[n:] for k in self.weights if k.startswith(self.prefix))
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
+class _ComponentIR:
+    """What the exporters read from the IR (``params`` and ``fingerprint``), for one
+    component under its own names."""
+
+    def __init__(self, ir: ModelIR, prefix: str) -> None:
+        n = len(prefix)
+        self.params = {k[n:]: v for k, v in ir.params.items() if k.startswith(prefix)}
+        self.fingerprint = ir.fingerprint
+
+
+def _components(model: torch.nn.Module) -> list[str]:
+    return list(getattr(model, "components", {}))
+
+
+def _copy_pipeline_files(source: Path, out: Path, components: list[str]) -> None:
+    """Everything in the pipeline folder that is not a component the lab holds:
+    ``model_index.json``, the scheduler, the tokenizer."""
+    out.mkdir(parents=True, exist_ok=True)
+    for item in sorted(source.iterdir()):
+        if item.name.startswith(".") or item.name in components:
+            continue
+        if item.is_dir():
+            shutil.copytree(item, out / item.name, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, out / item.name)
+
+
+def export_pipeline_merged(
+    model: torch.nn.Module,
+    ir: ModelIR,
+    out: Path,
+    *,
+    source: Path,
+    weights: Mapping[str, torch.Tensor] | None = None,
+) -> dict[str, Any]:
+    """The whole pipeline folder with the live weights: each component in its own folder under
+    Diffusers' (or transformers') own file names, the rest copied, so
+    ``DiffusionPipeline.from_pretrained`` loads it."""
+    components = _components(model)
+    _copy_pipeline_files(source, out, components)
+    warnings: list[str] = []
+    files: list[str] = []
+    for name in components:
+        prefix = name + "."
+        info = export_merged(
+            getattr(model, name),
+            _ComponentIR(ir, prefix),  # type: ignore[arg-type]
+            out / name,
+            source=source / name if (source / name).is_dir() else None,
+            weights=_Prefixed(weights, prefix) if weights is not None else None,
+        )
+        warnings += [f"{name}: {w}" for w in info.get("warnings", [])]
+        files += [f"{name}/{f}" for f in info.get("files", [])]
+    return {"path": str(out), "files": files, "components": components, "warnings": warnings}
+
+
+def export_pipeline_patch(
+    model: torch.nn.Module,
+    ir: ModelIR,
+    out: Path,
+    *,
+    changed: list[str],
+    weights: Mapping[str, torch.Tensor],
+    source: Path,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """One patch per component that changed, in ``out/<component>``, against the component's
+    folder; ``wspx apply`` writes the pipeline with them."""
+    out.mkdir(parents=True, exist_ok=True)
+    parts: dict[str, dict[str, Any]] = {}
+    for name in _components(model):
+        prefix = name + "."
+        mine = [n[len(prefix) :] for n in changed if n.startswith(prefix)]
+        if not mine:
+            continue
+        if not (source / name).is_dir():
+            raise WspxError(f"the base pipeline has no {name}/ folder to diff against")
+        parts[name] = export_patch(
+            getattr(model, name),
+            _ComponentIR(ir, prefix),  # type: ignore[arg-type]
+            out / name,
+            changed=mine,
+            weights=_Prefixed(weights, prefix),
+            source=source / name,
+            manifest={**manifest, "component": name},
+        )
+    full = {**manifest, "format": PIPELINE_PATCH_FORMAT, "components": sorted(parts)}
+    (out / MANIFEST).write_text(json.dumps(full, indent=2, sort_keys=True))
+    tensors = sum(int(p["tensors"]) for p in parts.values())
+    nbytes = sum(int(p["bytes"]) for p in parts.values())
+    return {
+        "path": str(out),
+        "files": [MANIFEST, *(f"{c}/{f}" for c, p in parts.items() for f in p["files"])],
+        "tensors": tensors,
+        "bytes": nbytes,
+        "warnings": [],
+        "notes": [
+            f"{tensors} tensor(s) in {len(parts)} component(s) ({', '.join(sorted(parts))}), "
+            f"{nbytes / 2**20:.1f} MB; `wspx apply` writes the pipeline with it"
+        ],
+    }
+
+
+def _apply_pipeline_patch(
+    base: Path, patch_dir: Path, out: Path, manifest: dict[str, Any]
+) -> dict[str, Any]:
+    components = list(manifest.get("components", []))
+    missing = [c for c in components if not (base / c).is_dir()]
+    if missing:
+        raise WspxError(f"the base pipeline has no {missing[0]}/: is it the one this was made on?")
+    _copy_pipeline_files(base, out, components)
+    tensors = shards = 0
+    for name in components:
+        info = apply_patch(base / name, patch_dir / name, out / name)
+        tensors += int(info["tensors"])
+        shards += int(info["shards"])
+    return {"path": str(out), "tensors": tensors, "shards": shards, "components": components}

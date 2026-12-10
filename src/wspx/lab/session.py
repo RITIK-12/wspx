@@ -47,6 +47,7 @@ from wspx.lab.check import (
     EditPlan,
     SmokeMetrics,
     degenerate_reasons,
+    denoiser_report,
     numeric_check,
     perplexity,
     smoke_report,
@@ -131,8 +132,18 @@ class Lab:
         engine: Engine | None = None,
         weights: Any = None,
         served: Any = None,
+        pipeline: Any = None,
     ) -> None:
         self.model = model
+        if engine is None and pipeline is not None:
+            from wspx.lab.engines import DiffusersEngine
+
+            engine = DiffusersEngine(model, pipe=pipeline)
+        self.pipe = pipeline
+        """The Diffusers pipeline (a diffusion model, :mod:`wspx.lab.diffusion`): ``model``
+        holds its components, so it renders with the working tree's weights."""
+        self._base_denoiser: Any = None
+        """The base's predictions on the recorded denoiser calls (the diffusion canary)."""
         self.engine = engine or Engine(model)
         """What generates: transformers here, or vLLM beside the lab (``[lab] engine``)."""
         self.progress: dict[str, Any] | None = None
@@ -1621,7 +1632,34 @@ class Lab:
                 report.extend(numeric_check(self.ir, self.tree, part, self.config.check))
         if level == "smoke" and self.ir.is_lm:
             report.extend(smoke_report(self._smoke(), self.config.check))
+        elif level == "smoke" and self.pipe is not None:
+            report.extend(denoiser_report(self._denoiser_canary(), self.config.check))
+            pipeline: Any = self.model
+            denoisers = tuple(f"{d}." for d in pipeline.denoisers)
+            elsewhere = sorted(
+                {d.tensor.split(".", 1)[0] for d in deltas if not d.tensor.startswith(denoisers)}
+            )
+            if elsewhere:
+                report.diagnostics.append(
+                    diag(
+                        Code.DENOISER_DRIFT,
+                        f"the denoiser canary replays recorded calls, so it does not see "
+                        f"edits to {', '.join(elsewhere)}: render to see them",
+                        severity=Severity.INFO,
+                    )
+                )
         return report
+
+    def _denoiser_canary(self) -> Any:
+        """The predicted noise against the base's on the recorded calls."""
+        from wspx.lab import diffusion
+
+        pipeline: Any = self.model
+        if self._base_denoiser is None:
+            with self.at_base():
+                _, self._base_denoiser = diffusion.canary(pipeline, None)
+        result, _ = diffusion.canary(pipeline, self._base_denoiser)
+        return result
 
     def _record(self, ref: Any) -> PatchRecord:
         handle = ref.handle if isinstance(ref, PatchRef) else str(ref)
@@ -2864,7 +2902,34 @@ class Lab:
             "processor": self.processor,
             "served": self.tree.served,
         }
-        if kind == "patch":
+        if self.pipe is not None and kind in ("patch", "merged"):
+            if self.source_dir is None:
+                raise WspxError("exporting a pipeline needs the folder it was loaded from")
+            weights = (
+                self.tree.weights
+                if self.tree.weights is not None
+                else dict(self.model.named_parameters())
+            )
+            if kind == "patch":
+                info = export.export_pipeline_patch(
+                    self.model,
+                    self.ir,
+                    out,
+                    changed=sorted(self.tree.state.tensors()),
+                    weights=weights,
+                    source=self.source_dir,
+                    manifest=self._patch_manifest(),
+                )
+            else:
+                info = export.export_pipeline_merged(
+                    self.model, self.ir, out, source=self.source_dir, weights=self.tree.weights
+                )
+        elif self.pipe is not None and kind in ("peft", "gguf"):
+            raise WspxError(
+                f"{kind} export is for language models; a pipeline exports as patch, merged or "
+                "bundle"
+            )
+        elif kind == "patch":
             if self.source_dir is None:
                 raise WspxError("a patch needs the base checkpoint folder; export merged instead")
             info = export.export_patch(
