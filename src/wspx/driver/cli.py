@@ -23,7 +23,6 @@ The pinned CLI versions are the ones the driver image installs.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil
@@ -36,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from wspx import procs
 from wspx.driver.loop import KEEP_GOING, MAX_RESUMES, WRAP_UP_S, Hooks, RunResult
 from wspx.driver.loop import hm as _hm
 from wspx.driver.streams import STREAMS
@@ -480,7 +480,7 @@ tool_timeout_sec = {CALL_TIMEOUT_S}
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            start_new_session=True,
+            **procs.group_kwargs(),
         )
         self.proc = proc
         done = threading.Event()
@@ -555,16 +555,8 @@ tool_timeout_sec = {CALL_TIMEOUT_S}
                     self.injected.append(str(cmd["text"]))
 
     def _kill(self) -> None:
-        proc = self.proc
-        if proc is None or proc.poll() is not None:
-            return
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(proc.pid, 15)
-        try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, 9)
+        if self.proc is not None:
+            procs.stop(self.proc, timeout=20)
 
 
 def _same_model(seen: str, wanted: str) -> bool:

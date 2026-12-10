@@ -22,7 +22,6 @@ import os
 import pickle
 import re
 import secrets
-import signal
 import socket
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from typing import Any, ClassVar
 import httpx
 import torch
 
+from wspx import procs
 from wspx.config import VllmSection
 from wspx.errors import WspxError
 from wspx.lab import analysis, checkpoint
@@ -571,7 +571,7 @@ class VLLMEngine(Engine):
         ]
         # a session of its own: closing it ends vLLM's engine process too, not only the worker
         self.proc = subprocess.Popen(
-            cmd, stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True
+            cmd, stdout=out, stderr=subprocess.STDOUT, env=env, **procs.group_kwargs()
         )
         if not self._closing:
             import atexit
@@ -621,16 +621,9 @@ class VLLMEngine(Engine):
 
     def close(self) -> None:
         proc = self.proc
-        if proc is not None and proc.poll() is None:
-            _signal_group(proc, signal.SIGTERM)
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                _signal_group(proc, signal.SIGKILL)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=30)
         if proc is not None:
-            _signal_group(proc, signal.SIGKILL)  # its engine process, if it outlived it
+            procs.stop(proc, timeout=30)
+            procs.terminate(proc, force=True)  # its engine process, if it outlived it
         self.http.close()
 
     def _failed(self, exc: BaseException) -> str:
@@ -1529,14 +1522,6 @@ class VLLMEngine(Engine):
         if self.plan is not None:
             line += "\n  " + self.plan.describe().replace("\n", "\n  ")
         return line
-
-
-def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
-    """Signal the worker's process group: vLLM's engine process is a child of the worker."""
-    if proc.pid <= 0:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(proc.pid, sig)
 
 
 def _wait_for_gpu_memory(plan: Plan | None, timeout: float = 120.0) -> None:
