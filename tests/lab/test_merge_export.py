@@ -75,6 +75,38 @@ class TestExport:
         index = json.loads((tmp_path / "out" / "model.safetensors.index.json").read_text())
         assert set(index["weight_map"]) >= {n for n, _ in model.named_parameters()}
 
+    def test_keeps_the_source_weight_names(self, tmp_path: Path) -> None:
+        # Diffusers loads diffusion_pytorch_model*, never model*
+        from safetensors.torch import save_file
+
+        model, ir, _, _ = make()
+        src = tmp_path / "src"
+        src.mkdir()
+        names = sorted(n for n, _ in model.named_parameters())
+        halves = {"a": names[: len(names) // 2], "b": names[len(names) // 2 :]}
+        params = dict(model.named_parameters())
+        weight_map = {}
+        for part, keys in halves.items():
+            fname = f"diffusion_pytorch_model-0000{1 if part == 'a' else 2}-of-00002.safetensors"
+            save_file({k: params[k].detach().clone() for k in keys}, str(src / fname))
+            weight_map.update(dict.fromkeys(keys, fname))
+        index = {"metadata": {}, "weight_map": weight_map}
+        (src / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(index))
+        (src / "config.json").write_text("{}")
+
+        one = export_merged(model, ir, tmp_path / "one", source=src)
+        assert one["files"] == ["diffusion_pytorch_model.safetensors"]
+        assert not list((tmp_path / "one").glob("*.index.json"))  # the source's is stale
+
+        many = export_merged(model, ir, tmp_path / "many", source=src, shard_bytes=4096)
+        out = tmp_path / "many"
+        assert len(many["files"]) > 1
+        assert all(f.startswith("diffusion_pytorch_model-") for f in many["files"])
+        written = json.loads((out / "diffusion_pytorch_model.safetensors.index.json").read_text())
+        assert set(written["weight_map"].values()) == set(many["files"])
+        assert set(written["weight_map"]) >= set(names)
+        assert not (out / "model.safetensors.index.json").exists()
+
     def test_peft_adapter_reproduces_the_edit(self, tmp_path: Path) -> None:
         peft = pytest.importorskip("peft")
         model, ir, tree, ctx = make(torch.float32)

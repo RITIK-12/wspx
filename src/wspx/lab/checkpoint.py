@@ -167,10 +167,30 @@ class Source:
     """``config.json``'s ``quantization_config``."""
     quant_config_file: bool = False
     """Whether ``hf_quant_config.json`` (ModelOpt-style) is present."""
+    stem: str = "model"
+    """What the weight files' names start with: ``model``, or Diffusers'
+    ``diffusion_pytorch_model``. Exports keep it, so the folder loads where the source did."""
+
+    @property
+    def index_name(self) -> str:
+        return f"{self.stem}.safetensors.index.json"
 
     @property
     def quantized(self) -> bool:
         return self.quantization is not None or self.quant_config_file
+
+
+_SHARD = re.compile(r"(-\d+-of-\d+)?\.safetensors$")
+
+
+def index_file(path: Path) -> Path | None:
+    """The folder's safetensors index: ``model.safetensors.index.json``, or the one another
+    naming writes (Diffusers' ``diffusion_pytorch_model.safetensors.index.json``)."""
+    preferred = path / "model.safetensors.index.json"
+    if preferred.is_file():
+        return preferred
+    found = sorted(path.glob("*.safetensors.index.json"))
+    return found[0] if found else None
 
 
 def read_source(path: Path | None) -> Source | None:
@@ -179,13 +199,17 @@ def read_source(path: Path | None) -> Source | None:
     path = Path(path)
     src = Source(path)
     every = {p.name for p in path.glob("*.safetensors")}
-    index = path / "model.safetensors.index.json"
-    if index.is_file():
+    index = index_file(path)
+    if index is not None:
         listed = set(json.loads(index.read_text()).get("weight_map", {}).values())
         src.weight_files = listed & every
         src.extra_files = every - listed
+        src.stem = index.name.removesuffix(".safetensors.index.json")
     else:
         src.weight_files = every
+        stems = {_SHARD.sub("", name) for name in every}
+        if len(stems) == 1:
+            src.stem = stems.pop()
     try:
         from safetensors import safe_open
 

@@ -58,7 +58,7 @@ def export_merged(
     dtype, and ``hf_quant_config.json`` lists it so. ``weights``: the working tree's values
     when the lab holds no copy of the model (read a layer at a time as they are written)."""
     out.mkdir(parents=True, exist_ok=True)
-    for stale in out.glob("*.safetensors"):
+    for stale in [*out.glob("*.safetensors"), *out.glob("*.safetensors.index.json")]:
         stale.unlink()
     persistent = _persistent_buffers(model)
     meta = dict(model.named_parameters())
@@ -139,11 +139,12 @@ def export_merged(
         written[name] = (checkpoint.st_dtype(t), tuple(t.shape))
     flush()
     files = []
+    stem = src.stem if src else "model"  # loaders find the weights by the source's names
     for i, names in enumerate(shards):
         fname = (
-            "model.safetensors"
+            f"{stem}.safetensors"
             if len(shards) == 1
-            else f"model-{i + 1:05d}-of-{len(shards):05d}.safetensors"
+            else f"{stem}-{i + 1:05d}-of-{len(shards):05d}.safetensors"
         )
         (out / f"part-{i:05d}.safetensors").rename(out / fname)
         files.append(fname)
@@ -154,7 +155,7 @@ def export_merged(
     for name in extras:  # draft heads and the like: not loaded, so never edited
         shutil.copy2(src.path / name, out / name)  # type: ignore[union-attr]
     if len(shards) > 1 or extras:
-        (out / "model.safetensors.index.json").write_text(
+        (out / f"{stem}.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map}, indent=2)
         )
     _copy_configs(
@@ -330,7 +331,7 @@ def _copy_configs(
                 not path.is_file()
                 or rel.parts[0].startswith(".")
                 or path.name.endswith(WEIGHT_SUFFIXES)
-                or path.name in ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+                or path.name.endswith((".safetensors.index.json", ".bin.index.json"))
                 or (dequantized and path.name == "hf_quant_config.json")
             ):
                 continue
@@ -725,7 +726,7 @@ def apply_patch(base: Path, patch_dir: Path, out: Path) -> dict[str, Any]:
     if new_only:
         extra = {n: stored[n] for n in new_only}
         save_file(extra, str(out / "patch-extra.safetensors"), metadata={"format": "pt"})
-        index = out / "model.safetensors.index.json"
+        index = out / src.index_name
         if index.exists():
             data = json.loads(index.read_text())
             data["weight_map"].update(dict.fromkeys(new_only, "patch-extra.safetensors"))

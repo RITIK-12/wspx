@@ -129,8 +129,11 @@ class Text:
                 )
             return self.media.batch(prompts, device)
         rows = [self.ids(p) for p in prompts]
-        if not rows or any(not r for r in rows):
-            raise WspxError("empty prompt")
+        if not rows:
+            raise WspxError("no prompts")
+        for i, (prompt, row) in enumerate(zip(prompts, rows, strict=True)):
+            if not row:
+                raise WspxError(self._empty(i, prompt))
         width = max(len(r) for r in rows)
         ids = torch.full((len(rows), width), self.pad_id, dtype=torch.long)
         mask = torch.zeros((len(rows), width), dtype=torch.long)
@@ -138,6 +141,21 @@ class Text:
             ids[i, width - len(row) :] = torch.tensor(row)
             mask[i, width - len(row) :] = 1
         return Batch(ids.to(device), mask.to(device))
+
+    def _empty(self, index: int, prompt: Prompt) -> str:
+        """Why prompt ``index`` has no ids: an empty prompt, or a tokenizer that made none."""
+        shown = repr(prompt) if len(repr(prompt)) <= 60 else repr(prompt)[:57] + "..."
+        if isinstance(prompt, str) and prompt and self.tokenizer is not None:
+            return (
+                f"prompt {index} ({shown}) encodes to no token ids: this model's tokenizer "
+                "produced none; pass prompts as lists of token ids"
+            )
+        if isinstance(prompt, Mapping):
+            return (
+                f"prompt {index} ({shown}) renders to no token ids: check its messages and "
+                "the tokenizer's chat template, or pass token ids"
+            )
+        return f"prompt {index} ({shown}) is empty"
 
     def token_id(self, token: str | int) -> int:
         if isinstance(token, int):

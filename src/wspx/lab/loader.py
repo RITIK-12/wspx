@@ -93,7 +93,7 @@ def load_hf(
     experts_implementation: str | None = None,
 ) -> Loaded:
     """Load a causal LM, a vision-language model or any AutoModel, and fingerprint it."""
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoConfig
 
     path = resolve_source(source, revision=revision, local_only=local_only)
     config = AutoConfig.from_pretrained(str(path), trust_remote_code=trust_remote_code)
@@ -125,11 +125,7 @@ def load_hf(
             f"(missing {missing[:5]}, unexpected {unexpected[:5]})"
         )
     model.eval()
-    tokenizer = None
-    try:
-        tokenizer = AutoTokenizer.from_pretrained(str(path), trust_remote_code=trust_remote_code)
-    except Exception:
-        tokenizer = None
+    tokenizer = load_tokenizer(path, trust_remote_code)
     readable = _verbatim_tensors(path, model)
     processor = _processor(path, auto, trust_remote_code) if tokenizer is not None else None
     return Loaded(
@@ -153,7 +149,7 @@ def load_skeleton(
     import re
 
     from accelerate import init_empty_weights
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoConfig
 
     path = resolve_source(source, revision=revision, local_only=local_only)
     config = AutoConfig.from_pretrained(str(path), trust_remote_code=trust_remote_code)
@@ -188,10 +184,7 @@ def load_skeleton(
         model.tie_weights()
     hollow(model)
     model.eval()
-    try:
-        tokenizer = AutoTokenizer.from_pretrained(str(path), trust_remote_code=trust_remote_code)
-    except Exception:
-        tokenizer = None
+    tokenizer = load_tokenizer(path, trust_remote_code)
     processor = _processor(path, auto, trust_remote_code) if tokenizer is not None else None
     return Loaded(
         model, tokenizer, fingerprint(path, source, revision), source, path, {}, processor
@@ -201,6 +194,7 @@ def load_skeleton(
 def float_sizes(
     source: str,
     *,
+    revision: str | None = None,
     dtype: str = "bfloat16",
     trust_remote_code: bool = False,
     local_only: bool = False,
@@ -211,11 +205,36 @@ def float_sizes(
 
     from wspx.lab.offload import sizes
 
-    path = resolve_source(source, local_only=local_only)
+    path = resolve_source(source, revision=revision, local_only=local_only)
     config = AutoConfig.from_pretrained(str(path), trust_remote_code=trust_remote_code)
     with torch.device("meta"):
         skeleton = _auto_class(config).from_config(config, trust_remote_code=trust_remote_code)
     return sizes(skeleton, DTYPES.get(dtype, torch.bfloat16))
+
+
+def load_tokenizer(path: Path, trust_remote_code: bool = False) -> Any:
+    """The checkpoint's tokenizer, or None when it has none.
+
+    transformers 5 does not raise for a folder without tokenizer files: it builds an empty
+    tokenizer (one entry) that encodes every string to no ids. That one counts as none, so
+    prompts are asked for as token ids and exports do not ship it."""
+    from transformers import AutoTokenizer
+
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(str(path), trust_remote_code=trust_remote_code)
+    except Exception:
+        return None
+    return tokenizer if usable_tokenizer(tokenizer) else None
+
+
+def usable_tokenizer(tokenizer: Any) -> bool:
+    """Whether a tokenizer has a vocabulary and turns plain text into ids."""
+    try:
+        if len(tokenizer) <= 1:
+            return False
+        return bool(tokenizer("hello world", add_special_tokens=False)["input_ids"])
+    except Exception:
+        return False
 
 
 def _processor(path: Path, auto: Any, trust_remote_code: bool) -> Any:
@@ -284,7 +303,12 @@ def load_module(spec: str, weights: str | None = None, **kwargs: Any) -> Loaded:
 
 
 def fingerprint(path: Path, source: str, revision: str | None) -> str:
-    """repo + revision + code hash + checkpoint file hashes."""
+    """repo + revision + code hash + checkpoint file hashes.
+
+    A Diffusers pipeline (``model_index.json``) keeps each component's weights and config in
+    a subfolder, so those count too and a cached model map is never reused for different
+    weights. Other folders hash as they always have: transformers loads only the top level,
+    and their commits' base must not change."""
     digest = hashlib.sha256()
     digest.update(f"{source}@{revision or ''}\n".encode())
     for file in sorted(path.glob("*.py")):
@@ -294,7 +318,31 @@ def fingerprint(path: Path, source: str, revision: str | None) -> str:
     config = path / "config.json"
     if config.exists():
         digest.update(f"config {_file_hash(config)}\n".encode())
+    for file in _nested_files(path):
+        rel = file.relative_to(path).as_posix()
+        digest.update(f"nested {rel} {_file_hash(file)}\n".encode())
     return "fp:" + digest.hexdigest()
+
+
+_NESTED = (".safetensors", ".py", ".json")
+
+
+def _nested_files(path: Path) -> list[Path]:
+    """A pipeline's ``model_index.json`` and the weights, code and configs in its component
+    folders, hidden folders such as ``.cache`` left out; none for any other folder."""
+    if not (path / "model_index.json").is_file():
+        return []
+    out = [path / "model_index.json"]
+    for file in sorted(path.rglob("*")):
+        parts = file.relative_to(path).parts
+        if (
+            len(parts) > 1
+            and not any(part.startswith(".") for part in parts)
+            and file.name.endswith(_NESTED)
+            and file.is_file()
+        ):
+            out.append(file)
+    return out
 
 
 def _file_hash(path: Path) -> str:
@@ -309,9 +357,11 @@ def _verbatim_tensors(path: Path, model: torch.nn.Module) -> dict[str, tuple[Pat
     """Parameters whose checkpoint tensor has the same name and shape (re-readable bases)."""
     from safetensors import safe_open
 
-    index = path / "model.safetensors.index.json"
+    from wspx.lab.checkpoint import index_file
+
+    index = index_file(path)
     files: dict[str, Path] = {}
-    if index.exists():
+    if index is not None:
         files = {k: path / v for k, v in json.loads(index.read_text())["weight_map"].items()}
     else:
         for file in path.glob("*.safetensors"):
