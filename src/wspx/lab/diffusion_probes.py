@@ -356,8 +356,11 @@ class PromptReader:
         root = getattr(self.pipeline, component)
         first = next(root.parameters())
         embeds, n = self.encoded(phrase)
-        batch = int(call.kwargs["encoder_hidden_states"].shape[0])
-        context = embeds.to(first.device, first.dtype).expand(batch, -1, -1)
+        recorded = call.kwargs["encoder_hidden_states"]
+        batch = int(recorded.shape[0])
+        # the recorded call's dtype: the first parameter may be one Diffusers keeps in
+        # float32 (Wan's scale_shift_table) while the layers that read the text are bf16
+        context = embeds.to(first.device, recorded.dtype).expand(batch, -1, -1)
         length = int(context.shape[1])
         got: dict[str, torch.Tensor] = {}
         handles = []
@@ -579,7 +582,7 @@ def decode(pipe: Any, latents: torch.Tensor) -> np.ndarray:
         raise WspxError(f"{type(pipe).__name__} has no vae to decode with")
     cfg = vae.config
     first = next(vae.parameters())
-    z = latents.to(first.device, first.dtype)
+    z = latents.to(first.device, getattr(vae, "dtype", first.dtype))  # as the pipeline decodes
     mean, std = getattr(cfg, "latents_mean", None), getattr(cfg, "latents_std", None)
     if mean is not None and std is not None and z.dim() == 5:
         shape = (1, z.shape[1], 1, 1, 1)

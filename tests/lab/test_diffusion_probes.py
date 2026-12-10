@@ -96,6 +96,14 @@ class TestPromptGrep:
             "transformer.blocks.0.attn1.to_k.weight": None
         }
 
+    def test_a_bf16_pipeline_reads_the_prompt(self, checkpoint: Path, tmp_path: Path) -> None:
+        # Diffusers keeps Wan's scale_shift_table in float32 when the rest loads in bf16;
+        # the prompt states took its dtype and the bf16 layers refused them (seen on Wan2.2)
+        lab = open_lab(str(checkpoint), store=tmp_path / "s", dtype="bfloat16", device="cpu")
+        assert next(lab.model.transformer.parameters()).dtype == torch.float32
+        hits = lab.grep('prompt("anime")', scope="*.attn2.to_v", top=3)
+        assert 'rows ranked by prompt("anime")' in hits.summary
+
     def test_refusals(self, lab: Any, tiny_lm: Any, tmp_path: Path) -> None:
         with pytest.raises(GrepError, match="no tensor in the scope reads the prompt"):
             lab.grep('prompt("anime")', scope="L*.ffn.net.2")
