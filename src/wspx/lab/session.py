@@ -1905,8 +1905,15 @@ class Lab:
     # ------------------------------------------------------------------ null band
 
     def _null_rel(self, suite: Suite, key: str) -> str:
-        engine = "" if self.engine.name == "hf" else f"-{self.engine.name}"
-        return f"nulls/{key}/{suite.name}/{suite.hash}-{suite.seed}{engine}.json"
+        return f"nulls/{key}/{suite.name}/{suite.hash}-{suite.seed}{self._engine_tag()}.json"
+
+    def _engine_tag(self) -> str:
+        """The engine's part of a kept run's or band's name: none for transformers, else the
+        engine and the version of how prompts reach it (``Engine.render``)."""
+        if self.engine.name == "hf":
+            return ""
+        render = getattr(self.engine, "render", "")
+        return f"-{self.engine.name}" + (f"-{render}" if render else "")
 
     def _cached_band(self, suite: Suite, ref: TreeState) -> runner.NullBand | None:
         """The band kept for ``ref``; one that is not finite (kept before 0.3.2, from
@@ -2059,9 +2066,10 @@ class Lab:
 
     def _run_rel(self, suite: Suite, key: str) -> str:
         """Where a suite's run on the weights ``key`` is kept: one file per engine, since
-        vLLM and transformers do not answer token for token alike."""
-        engine = "" if self.engine.name == "hf" else f"-{self.engine.name}"
-        return f"runs/{key}/{suite.name}/{suite.hash}-{suite.seed}{engine}.json"
+        vLLM and transformers do not answer token for token alike, and per version of how
+        prompts reach it (seen live: 0.3.3 fixed how image prompts reach vLLM, and reused the
+        runs scored before the fix)."""
+        return f"runs/{key}/{suite.name}/{suite.hash}-{suite.seed}{self._engine_tag()}.json"
 
     def _run(self, suite: Suite, state: TreeState) -> runner.RunResult:
         key = self.tree_key(state)

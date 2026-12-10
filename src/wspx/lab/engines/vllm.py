@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import torch
@@ -422,6 +422,11 @@ def free_port() -> int:
 
 class VLLMEngine(Engine):
     """Generation by a vLLM worker that holds the same weights as the lab."""
+
+    render: ClassVar[str] = "r2"
+    """r2: Inkling image prompts without the template's stray pad (``vllm_text``, since 0.3.3).
+    Runs kept before r2 carry no version: up to 0.3.2 every image prompt served had that pad,
+    and 0.3.3 reused those runs."""
 
     def __init__(
         self,

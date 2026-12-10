@@ -13,7 +13,7 @@ import hashlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -61,6 +61,10 @@ class Engine:
     model: torch.nn.Module
     name: str = "hf"
     notes: list[str] = field(default_factory=list)
+    render: ClassVar[str] = ""
+    """The version of how prompts reach this engine. Kept runs and null bands are named with
+    it, so raising it when that changes (a template, how images are sent) keeps results made
+    the old way from being reused."""
 
     def generate_scored(
         self,

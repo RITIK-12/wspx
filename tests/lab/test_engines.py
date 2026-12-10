@@ -201,7 +201,13 @@ def test_suite_runs_are_cached_per_engine_and_say_which(tmp_path: Path) -> None:
     assert run["engine"]["engine"] == "vllm"
     assert "vLLM 0.34.0" in out.summary
     stored = lab.store.glob(f"runs/{lab.tree_key()}", "*/*.json")
-    assert any(p.endswith("-vllm.json") for p in stored)
+    # named with how prompts reach vLLM too: seen live, 0.3.3 fixed how image prompts reach
+    # it and reused the runs kept before the fix
+    from wspx.lab.engines.vllm import VLLMEngine
+
+    assert VLLMEngine.render
+    assert any(p.endswith(f"-vllm-{VLLMEngine.render}.json") for p in stored)
+    assert not any(p.endswith("-vllm.json") for p in stored)
 
 
 def test_status_shows_the_engine(tmp_path: Path) -> None:
