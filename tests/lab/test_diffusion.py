@@ -48,6 +48,12 @@ class TestMap:
             block = f"{name}.blocks.0.attn2.to_k.weight"
             assert lab.ir.coverage[block].exercised
 
+    def test_arch_lists_a_block_of_either_expert(self, lab: Any) -> None:
+        for block, prefix in (("L1", "L1."), ("transformer_2:L1", "transformer_2:L1.")):
+            text = lab.arch(block).summary
+            assert text.startswith(f"27 tensor(s) match {block}.*"), text[:80]
+            assert f"{prefix}attn2.to_k " in text
+
     def test_keys_carry_the_component(self, lab: Any) -> None:
         key = lab.ir.key_of
         assert key("transformer.blocks.1.attn2.to_k.weight") == "L1.attn2.to_k"
@@ -143,6 +149,25 @@ class TestEdits:
     def test_language_tools_say_so(self, lab: Any) -> None:
         with pytest.raises(WspxError, match="use render"):
             lab.engine.generate(lab.text, ["a cat"])
+
+    def test_the_canary_suite_scores_the_denoisers(self, lab: Any) -> None:
+        # test, compare and bisect fell back to the language canary and refused (seen on Wan2.2)
+        lab.edit.scale("transformer_2:L0.attn2.to_v", factor=1.5)
+        lab.commit("scale one expert")
+        result = lab.test("canary", vs="base")
+        assert result.ok
+        assert "canary [dev] 2/2 passed" in result.summary
+        assert "denoiser change vs base" in result.summary
+        assert "where a larger change is worse" in result.summary
+        items = {c["item"]: c for c in lab.test("canary", caller="ui").data["runs"][0]["checks"]}
+        assert set(items) == {"canary-transformer", "canary-transformer_2"}
+        assert items["canary-transformer"]["score"] == pytest.approx(0.0, abs=1e-6)
+        assert 0.0 < items["canary-transformer_2"]["score"] <= 0.10
+        assert "canary: base 2/2 vs HEAD 2/2" in lab.compare("canary", a="base", b="HEAD").summary
+        assert "does not regress" in lab.bisect("canary").summary
+        lab.edit.scale("transformer_2:L0.attn2.to_v", factor=40.0)
+        failed = lab.test("canary").summary
+        assert "canary [dev] 1/2 passed" in failed, failed
 
 
 class TestExport:

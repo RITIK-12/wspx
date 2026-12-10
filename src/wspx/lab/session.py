@@ -466,8 +466,8 @@ class Lab:
         return self._edit_table
 
     def _arch_scope(self, scope: str, limit: int) -> ToolResult:
-        if re.fullmatch(r"L[\d*,\-]+", scope):
-            scope += ".*"  # a layer (or range) on its own: everything in it
+        if re.fullmatch(r"(?:[\w.]+:)?L[\d*,\-]+", scope):
+            scope += ".*"  # a layer (or range) on its own, transformer_2:L3 too: all of it
         targets = self.resolve(scope)
         rows = []
         for t in targets:
@@ -2611,6 +2611,8 @@ class Lab:
                 engine=self.engine,
                 completer=self.complete,
                 renderer=self._suite_render if self.pipe is not None else None,
+                drift=self._suite_drift if self.pipe is not None else None,
+                drift_limit=self.config.check.max_denoiser_rel,
             )
             result = runner.run_suite(suite, model, key)
             result.engine = self.engine.provenance()
@@ -2619,6 +2621,10 @@ class Lab:
             result.staged = len(self.staged) if working else 0
         self.store.write_file(rel, result.to_json())
         return result
+
+    def _suite_drift(self) -> dict[str, float]:
+        canary = self._denoiser_canary()
+        return {k: v if canary.finite else math.inf for k, v in canary.per_denoiser.items()}
 
     def _suite_render(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
         record, _ = self._render_record(prompt, suite=True, **kwargs)

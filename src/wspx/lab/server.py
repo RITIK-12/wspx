@@ -600,7 +600,8 @@ def open_lab(
             )
     if why_not:
         lab.engine.notes.append(why_not)
-        print(f"wspx lab: transformers generates: {why_not}", file=sys.stderr, flush=True)
+        what = "" if lab.pipe is not None else "transformers generates: "  # why_not says
+        print(f"wspx lab: {what}{why_not}", file=sys.stderr, flush=True)
     return lab
 
 

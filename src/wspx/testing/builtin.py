@@ -54,6 +54,14 @@ CANARY_PROMPTS = [
 
 def canary_suite() -> Suite:
     def run(model: Any) -> Iterator[Check]:
+        if getattr(model, "is_diffusion", False):
+            # a diffusion model: how far each denoiser's predictions moved from the base's
+            limit = model.drift_limit
+            for name, rel in model.denoiser_drift().items():
+                check = Check(rel <= limit, rel, "drift", f"≤ {limit:g}")
+                check.item = f"canary-{name}"
+                yield check
+            return
         prompts = model.canary_prompts() if hasattr(model, "canary_prompts") else CANARY_PROMPTS
         for i, prompt in enumerate(prompts):
             kl = model.kl_vs_base(prompt)

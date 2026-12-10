@@ -322,6 +322,7 @@ def paired(
 
 MEASURES = {
     "kl": "KL vs base (lower is better)",
+    "drift": "denoiser change vs base (lower is better)",
     "logit_diff": "logit difference",
     "judge": "judge score",
     "margin": "margin (log-odds of the right answer)",
@@ -514,6 +515,7 @@ def summary(
             f"  vs {label}: Δ {p.mean_delta:+.3f} [95% CI {p.ci_low:+.3f}, {p.ci_high:+.3f}] "
             f"({what} here minus at {label}"
             + (", where a higher KL is worse" if kinds == {"kl"} else "")
+            + (", where a larger change is worse" if kinds == {"drift"} else "")
             + f") · {p.flips_up} fixed, {p.flips_down} broken (n={p.n})"
         )
         if not math.isnan(p.balanced_delta):

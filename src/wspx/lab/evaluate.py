@@ -101,8 +101,14 @@ class SuiteModel:
         engine: Engine | None = None,
         completer: Callable[..., list[dict[str, Any]]] | None = None,
         renderer: Callable[..., dict[str, Any]] | None = None,
+        drift: Callable[[], dict[str, float]] | None = None,
+        drift_limit: float = 0.10,
     ) -> None:
         self._model = model
+        self._drift = drift
+        """A diffusion model's canary: each denoiser's predictions against the base's."""
+        self.drift_limit = drift_limit
+        """The largest relative change ``check`` allows (``[check] max_denoiser_rel``)."""
         self._completer = completer
         self._renderer = renderer
         """The lab's renders (a diffusion model), kept and cached as the ``render`` tool's."""
@@ -113,6 +119,19 @@ class SuiteModel:
         self._text = text
         self._at_base = at_base
         self._base_cache: dict[str, Any] = {}
+
+    @property
+    def is_diffusion(self) -> bool:
+        return self._renderer is not None
+
+    def denoiser_drift(self) -> dict[str, float]:
+        """Each denoiser's predictions on the recorded calls against the base's, as a
+        relative change (``inf`` when they are not finite): a diffusion model's canary."""
+        if self._drift is None:
+            raise ValueError(
+                "denoiser_drift is for diffusion models; a language model has kl_vs_base"
+            )
+        return self._drift()
 
     def canary_prompts(self) -> list[Prompt]:
         """The fixed canary: text prompts with a tokenizer, seeded token ids without one."""
