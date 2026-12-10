@@ -54,7 +54,13 @@ class Loaded:
 
 
 def _load_pipeline(
-    path: Path, source: str, revision: str | None, *, dtype: str, device: str | None
+    path: Path,
+    source: str,
+    revision: str | None,
+    *,
+    dtype: str,
+    device: str | None,
+    streamed: bool = False,
 ) -> Loaded:
     """A Diffusers pipeline as one module (:mod:`wspx.lab.diffusion`)."""
     from wspx.lab import devices
@@ -62,7 +68,7 @@ def _load_pipeline(
     torch_dtype = DTYPES.get(dtype, torch.bfloat16)
     target = devices.default(device)
     torch_dtype = devices.supported_dtype(torch_dtype, target)
-    loaded = diffusion.load_pipeline(path, dtype=torch_dtype, device=target)
+    loaded = diffusion.load_pipeline(path, dtype=torch_dtype, device=target, streamed=streamed)
     return Loaded(
         loaded.pipeline, None, fingerprint(path, source, revision), source, path, loaded.readable
     )
@@ -107,17 +113,20 @@ def load_hf(
     local_only: bool = False,
     attn_implementation: str | None = None,
     experts_implementation: str | None = None,
+    streamed: bool = False,
 ) -> Loaded:
     """Load a causal LM, a vision-language model or any AutoModel, and fingerprint it.
 
-    ``device``: where it loads (:mod:`wspx.lab.devices`; default CUDA, then MPS, then CPU)."""
+    ``device``: where it loads (:mod:`wspx.lab.devices`; default CUDA, then MPS, then CPU).
+    ``streamed`` (a Diffusers pipeline): its layer blocks stay in host memory and run on
+    ``device`` one at a time, leaving the GPU to an engine beside the lab."""
     from transformers import AutoConfig
 
     from wspx.lab import devices
 
     path = resolve_source(source, revision=revision, local_only=local_only)
     if diffusion.is_pipeline(path):
-        return _load_pipeline(path, source, revision, dtype=dtype, device=device)
+        return _load_pipeline(path, source, revision, dtype=dtype, device=device, streamed=streamed)
     config = AutoConfig.from_pretrained(str(path), trust_remote_code=trust_remote_code)
     where = devices.device_map(device)
     torch_dtype: Any = DTYPES.get(dtype, "auto")

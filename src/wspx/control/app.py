@@ -108,7 +108,7 @@ class NewSession(BaseModel):
     revision: str | None = None
     dtype: str = "bfloat16"
     trust_remote_code: bool = False
-    engine: Literal["auto", "hf", "vllm"] = "auto"
+    engine: Literal["auto", "hf", "vllm", "vllm-omni"] = "auto"
     driver_images: Literal["auto", "off"] = "auto"
     effort: Effort = "high"
     cpu: float | None = Field(None, gt=0, le=64)

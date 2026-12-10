@@ -174,13 +174,14 @@ class VllmSection(_Section):
 
 
 class LabSection(_Section):
-    engine: Literal["auto", "hf", "vllm"] = "auto"
+    engine: Literal["auto", "hf", "vllm", "vllm-omni"] = "auto"
     """What generates: ``generate``, test suites, check's smoke prompts and ``run`` scripts'
     batches. ``vllm`` serves the lab's weights and takes every edit as it is made, so what is
     tested is what vLLM serves; ``hf`` is transformers in the lab. ``auto`` is vLLM wherever
     it can serve the model (a GPU, an architecture this vLLM has, and weights wspx can write
     edits in) and transformers otherwise, saying why. Probes (trace, activations, contrast,
-    grep) always use transformers."""
+    grep) always use transformers. A diffusion pipeline renders on ``vllm-omni`` (``auto``:
+    where it is installed and there is a GPU) or with Diffusers in the lab (``hf``)."""
     vllm: VllmSection = Field(default_factory=VllmSection)
     device: str = Field(default="auto", pattern=r"^(auto|cpu|mps|cuda(:\d+)?)$")
     """Where transformers holds the lab's model: ``auto`` is CUDA, then Apple's MPS, then

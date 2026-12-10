@@ -42,8 +42,9 @@ wspx keys set anthropic     # kept in this machine's keychain
 
 `wspx up` runs the control plane, the gateway and each session's lab on this
 machine. `wspx engines list` shows the vLLM build that fits it (CUDA, ROCm, the
-CPU build or vLLM-Metal on Apple silicon) and `wspx engines install` installs
-it; elsewhere transformers generates. Locally, drivers cannot use `run` or
+CPU build or vLLM-Metal on Apple silicon), and vLLM-Omni for diffusion models on
+Linux GPUs, and `wspx engines install` installs them; elsewhere transformers
+generates and Diffusers renders. Locally, drivers cannot use `run` or
 project tools unless you start with `--allow-run`. `wspx use local` and
 `wspx use cloud` switch the CLI between the two.
 
@@ -316,7 +317,7 @@ token = true                # `wspx keys set mcp:papers`; the control plane hold
 gpu = "L4"
 grace = "15m"               # keep the lab warm this long after the session goes idle
 max_gpu_time = "2h"         # then the session's agent and lab stop
-engine = "auto"             # vLLM serves wherever it can (edits reach it live); "hf" or "vllm" to pick
+engine = "auto"             # vLLM, or vLLM-Omni for diffusion, wherever it can serve; or "hf"
 device = "auto"             # where the lab computes: cuda, mps (Apple GPUs) or cpu
 cpu = 8                     # cores for the lab (default 4 with a GPU)
 memory = 65536              # MiB

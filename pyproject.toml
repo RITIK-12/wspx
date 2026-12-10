@@ -167,7 +167,7 @@ mypy_path = "src"
 packages = ["wspx"]
 
 [[tool.mypy.overrides]]
-module = ["modal.*", "gguf.*", "pyarrow.*", "peft.*", "accelerate.*", "av.*", "PIL.*", "vllm.*"]
+module = ["modal.*", "gguf.*", "pyarrow.*", "peft.*", "accelerate.*", "av.*", "PIL.*", "vllm.*", "vllm_omni.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

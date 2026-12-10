@@ -287,9 +287,16 @@ class LoadedPipeline:
 
 
 def load_pipeline(
-    path: Path, *, dtype: torch.dtype, device: str | None, local_only: bool = True
+    path: Path,
+    *,
+    dtype: torch.dtype,
+    device: str | None,
+    local_only: bool = True,
+    streamed: bool = False,
 ) -> LoadedPipeline:
-    """The pipeline in ``path``, on ``device``, its denoiser calls recorded."""
+    """The pipeline in ``path``, on ``device``, its denoiser calls recorded. ``streamed``:
+    its layer blocks stay in host memory and run on ``device`` one at a time (vLLM-Omni
+    holds the GPU copy)."""
     try:
         from diffusers import DiffusionPipeline
     except ImportError as exc:
@@ -301,11 +308,19 @@ def load_pipeline(
     load: Any = DiffusionPipeline.from_pretrained
     pipe = load(str(path), dtype=dtype, local_files_only=local_only)
     target = devices.default(device)
-    pipe.to(target)
+    if not streamed:
+        pipe.to(target)
     if hasattr(pipe, "set_progress_bar_config"):
         pipe.set_progress_bar_config(disable=True)
     pipeline = Pipeline(pipe, denoisers_of(pipe))
     pipeline.eval()
+    if streamed:
+        import sys
+
+        from wspx.lab.offload import stream
+
+        placed = stream(pipeline, target)
+        print(f"wspx lab: {placed.describe()}", file=sys.stderr, flush=True)
     pipeline.record()
     return LoadedPipeline(pipeline, verbatim(path, pipeline))
 

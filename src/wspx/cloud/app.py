@@ -34,6 +34,7 @@ from wspx.cloud import (
     PRIVATE_VOLUME,
     STORE_VOLUME,
 )
+from wspx.engines import OMNI
 
 app = modal.App(APP_NAME)
 
@@ -166,6 +167,14 @@ ARCHS = (
     "> /opt/vllm/wspx-archs.json || rm -f /opt/vllm/wspx-archs.json"
 )
 """The architectures this vLLM serves, recorded once (``[lab] engine = "auto"`` reads it)."""
+OMNI_INSTALL = (
+    "(python -m venv /opt/vllm-omni && /opt/vllm-omni/bin/pip install --no-cache-dir "
+    f"'vllm=={OMNI}' 'vllm-omni=={OMNI}' && /opt/vllm-omni/bin/python -P -c 'import vllm_omni') "
+    "|| (echo 'wspx: vLLM-Omni did not install; Diffusers renders' && rm -rf /opt/vllm-omni)"
+)
+"""vLLM-Omni, for diffusion pipelines, in an environment of its own (it pins the vLLM of its
+own minor version). A failed install leaves the image without it: labs render with
+Diffusers, and say why."""
 vllm_lab_image = _image(
     LAB_EXTRAS,
     below=lambda image: (
@@ -175,6 +184,7 @@ vllm_lab_image = _image(
         )
         .run_commands(ARCHS)
         .env({"WSPX_VLLM_PYTHON": "/opt/vllm/bin/python"})
+        .run_commands(OMNI_INSTALL)
     ),
 )
 

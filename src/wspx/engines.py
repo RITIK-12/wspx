@@ -52,6 +52,8 @@ RELEASES = "https://github.com/vllm-project/vllm/releases/download"
 METAL_INSTALLER = "https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh"
 CLOUD_PYTHON = "/opt/vllm/bin/python"
 """Where the cloud's vLLM lab image keeps its vLLM."""
+CLOUD_OMNI_PYTHON = "/opt/vllm-omni/bin/python"
+"""And its vLLM-Omni, where that installed."""
 MANIFEST = "engine.json"
 OMNI_MIN_COMPUTE = (7, 5)
 OMNI_ROCM_ARCHS = ("gfx942",)
@@ -413,8 +415,9 @@ def find_python(engine: str = "vllm", *, root: Path | None = None) -> str | None
     for env in installed(root):
         if env.engine == engine and env.verified and Path(env.python).exists():
             return env.python
-    if engine == "vllm" and Path(CLOUD_PYTHON).exists():
-        return CLOUD_PYTHON
+    cloud = {"vllm": CLOUD_PYTHON, "vllm-omni": CLOUD_OMNI_PYTHON}[engine]
+    if Path(cloud).exists():
+        return cloud
     return None
 
 

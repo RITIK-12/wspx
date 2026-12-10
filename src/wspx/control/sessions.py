@@ -1486,6 +1486,7 @@ GPU_CAPABILITY = {
 }
 """CUDA compute capability of Modal's GPU types."""
 VLLM_MIN_CAPABILITY = 8.0
+OMNI_MIN_CAPABILITY = 7.5
 
 
 def _capability(gpu: str) -> float | None:
@@ -1495,24 +1496,26 @@ def _capability(gpu: str) -> float | None:
 
 def check_engine_gpu(engine: str, gpu: str | None) -> None:
     """Refuse at creation what the lab could only fail at minutes later."""
-    if engine not in ("auto", "hf", "vllm"):
-        raise WspxError(f"unknown engine {engine!r}; use 'auto', 'hf' or 'vllm'")
-    if engine != "vllm":
+    if engine not in ("auto", "hf", "vllm", "vllm-omni"):
+        raise WspxError(f"unknown engine {engine!r}; use 'auto', 'hf', 'vllm' or 'vllm-omni'")
+    if engine not in ("vllm", "vllm-omni"):
         return
     if not gpu:
-        raise WspxError("engine = 'vllm' needs a GPU: set [lab] gpu, e.g. 'H100' or 'H100:2'")
+        raise WspxError(f"engine = '{engine}' needs a GPU: set [lab] gpu, e.g. 'H100' or 'H100:2'")
     capability = _capability(gpu)
-    if capability is not None and capability < VLLM_MIN_CAPABILITY:
+    least = VLLM_MIN_CAPABILITY if engine == "vllm" else OMNI_MIN_CAPABILITY
+    if capability is not None and capability < least:
         raise WspxError(
-            f"engine = 'vllm' needs compute capability {VLLM_MIN_CAPABILITY} or newer, and a "
+            f"engine = '{engine}' needs compute capability {least} or newer, and a "
             f"{gpu.split(':')[0].upper()} has {capability}; use an L4, A100, L40S, H100 or newer"
         )
 
 
 def wants_vllm(engine: str, gpu: str | None) -> bool:
     """Whether the lab starts from the vLLM lab image: ``vllm``, or ``auto`` on a GPU vLLM
-    runs on (the lab then decides whether vLLM serves this model)."""
-    if engine == "vllm":
+    runs on (the lab then decides whether vLLM serves this model). The image has vLLM-Omni
+    too, for diffusion pipelines."""
+    if engine in ("vllm", "vllm-omni"):
         return True
     if engine != "auto" or not gpu:
         return False

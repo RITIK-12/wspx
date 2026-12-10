@@ -15,6 +15,8 @@ import json
 import math
 import re
 import runpy
+import shutil
+import sys
 import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
@@ -146,6 +148,9 @@ class Lab:
         """The base's predictions on the recorded denoiser calls (the diffusion canary)."""
         self.engine = engine or Engine(model)
         """What generates: transformers here, or vLLM beside the lab (``[lab] engine``)."""
+        self.renderer: Any = None
+        """What renders a pipeline when the lab's Diffusers does not: vLLM-Omni
+        (:class:`wspx.lab.engines.omni.OmniRenderer`)."""
         self.progress: dict[str, Any] | None = None
         """A long call's progress, reported with the heartbeat."""
         self._attachments: list[dict[str, Any]] = []
@@ -1041,7 +1046,7 @@ class Lab:
             "seed": seed,
             "images": {k: hashlib.sha256(data).hexdigest() for k, (data, _) in pictures.items()},
             "pipeline": type(self.pipe).__name__,
-            "engine": self.engine.name,
+            "engine": self.renderer.name if self.renderer is not None else self.engine.name,
         }
         key = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:24]
         rel = f"renders/{self.tree_key()}/{key}.json"
@@ -1059,7 +1064,25 @@ class Lab:
                 last_image=pictures["last_image"][1] if "last_image" in pictures else None,
                 negative=negative,
             )
-            record = self._keep_render(renders.run(self.pipe, args, fps=p.fps), ident, key)
+            if self.renderer is not None:
+                try:
+                    out = self._omni_render(prompt, negative, p, seed, pictures)
+                except WspxError as exc:
+                    if self.config.lab.engine == "vllm-omni":
+                        raise
+                    self._omni_failed(exc)
+                    return self._render_record(
+                        prompt,
+                        image=image,
+                        last_image=last_image,
+                        negative=negative,
+                        preset=preset,
+                        seed=seed,
+                        suite=suite,
+                    )
+            else:
+                out = renders.run(self.pipe, args, fps=p.fps)
+            record = self._keep_render(out, ident, key)
             # who rendered it and from which files, for the UI (not part of the key)
             record["session"] = self.session
             record["inputs"] = {
@@ -1069,6 +1092,78 @@ class Lab:
             record["when"] = time.time()
             self.store.write_file(rel, json.dumps(record, sort_keys=True).encode())
         return record, cached
+
+    def _omni_render(
+        self,
+        prompt: str,
+        negative: str,
+        preset: Any,
+        seed: int,
+        pictures: dict[str, tuple[bytes, Any]],
+    ) -> Any:
+        """A render on vLLM-Omni of the live weights: the worker restarts on them when they
+        changed since it loaded."""
+        from wspx.lab import export, renders
+        from wspx.lab.engines.omni import options_for
+
+        renderer = self.renderer
+        key = self.tree_key()
+        if not self.tree.state.tensors():
+            if self.source_dir is None:
+                raise WspxError("vLLM-Omni serves a pipeline folder; this one has none")
+            folder = Path(self.source_dir)
+        else:
+            source = self.source_dir
+            if source is None:
+                raise WspxError("vLLM-Omni serves a pipeline folder; this one has none")
+            weights = (
+                self.tree.weights
+                if self.tree.weights is not None
+                else dict(self.model.named_parameters())
+            )
+
+            def write(out: Path) -> None:
+                patch = out.with_name(out.name + "-patch")
+                try:
+                    export.export_pipeline_patch(
+                        self.model,
+                        self.ir,
+                        patch,
+                        changed=sorted(self.tree.state.tensors()),
+                        weights=weights,
+                        source=Path(source),
+                        manifest=self._patch_manifest(),
+                    )
+                    export.apply_patch(Path(source), patch, out, link=True)
+                finally:
+                    shutil.rmtree(patch, ignore_errors=True)
+
+            folder = renderer.weights(key, write)
+        renderer.serve(key, folder)
+        _, extra = options_for(self.pipe)
+        request = {
+            "prompt": prompt,
+            "negative": negative or preset.negative,
+            "height": preset.height,
+            "width": preset.width,
+            "frames": preset.frames,
+            "steps": preset.steps,
+            "guidance": preset.guidance,
+            "seed": seed,
+            "extra": extra,
+            **{name: renderer.image(data) for name, (data, _) in pictures.items()},
+        }
+        frames, finite = renderer.render(request)
+        return renders.Rendered(frames, finite, preset.fps, renders.motion_stats(frames))
+
+    def _omni_failed(self, exc: Exception) -> None:
+        """vLLM-Omni failed with ``engine = "auto"``: Diffusers renders from now on."""
+        renderer, self.renderer = self.renderer, None
+        if renderer is not None:
+            renderer.stop()
+        note = f"vLLM-Omni failed ({str(exc)[:300]}); Diffusers renders in the lab"
+        self.engine.notes.append(note)
+        print(f"wspx lab: {note}", file=sys.stderr, flush=True)
 
     def _render_image(self, path: str | Path, *, suite: bool = False) -> tuple[bytes, Any]:
         """An input image from the project (never from a hidden suite, unless the suite's

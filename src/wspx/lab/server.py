@@ -474,6 +474,7 @@ def open_lab(
         revision=revision,
         local_only=local_only,
     )
+    omni_python, omni_why = _plan_omni(config, args)
     engine_plan, why_not, sizes, on_disk = _plan_engines(config, args)
     weights = served = None
     if engine_plan is not None:
@@ -486,9 +487,10 @@ def open_lab(
             dtype=dtype,
             trust_remote_code=trust_remote_code,
             local_only=local_only,
-            device=config.lab.device,
+            device="cuda:0" if omni_python else config.lab.device,
             attn_implementation=config.model.attn_implementation,
             experts_implementation=config.model.experts_implementation,
+            streamed=omni_python is not None,  # vLLM-Omni holds the GPU copy
         )
     ir = _cached_ir(store, loaded.fingerprint)
     if ir is None:
@@ -518,7 +520,17 @@ def open_lab(
         pipeline=pipe_of(loaded.model),
     )
     if lab.pipe is not None:
-        why_not = ""  # the Diffusers engine renders it: nothing to explain
+        why_not = omni_why  # Diffusers renders it; say why not vLLM-Omni, when it could have
+        if omni_python is not None:
+            try:
+                _start_omni(lab, omni_python)
+            except Exception as exc:
+                if config.lab.engine == "vllm-omni":
+                    raise
+                why_not = (
+                    f"vLLM-Omni did not start ({type(exc).__name__}: {str(exc)[:300]}); "
+                    "Diffusers renders in the lab"
+                )
     if engine_plan is not None and loaded.path is not None:
         try:
             lab.engine = _start_vllm(lab, loaded, config, engine_plan, on_disk, sizes, args)
@@ -534,6 +546,59 @@ def open_lab(
         lab.engine.notes.append(why_not)
         print(f"wspx lab: transformers generates: {why_not}", file=sys.stderr, flush=True)
     return lab
+
+
+def _plan_omni(config: Any, args: Any) -> tuple[str | None, str]:
+    """Whether vLLM-Omni renders this lab's diffusion pipeline: its Python (``None``: the
+    lab's Diffusers renders), and why not when it might have."""
+    if config.lab.engine not in ("auto", "vllm-omni"):
+        return None, ""
+    import torch
+
+    from wspx.engines import find_python
+    from wspx.errors import WspxError
+    from wspx.lab.diffusion import is_pipeline
+    from wspx.lab.loader import resolve_source
+
+    path = resolve_source(args.model, revision=args.revision, local_only=args.local_only)
+    if not is_pipeline(path):
+        if config.lab.engine == "vllm-omni":
+            raise WspxError(
+                f"engine = 'vllm-omni' renders diffusion pipelines; {args.model} is not one "
+                "(no model_index.json)"
+            )
+        return None, ""
+    python = find_python("vllm-omni")
+    why = ""
+    if python is None:
+        why = "vLLM-Omni is not installed here (`wspx engines install`); Diffusers renders"
+    elif not torch.cuda.is_available():
+        why = "vLLM-Omni needs a CUDA or ROCm GPU; Diffusers renders"
+    if why and config.lab.engine == "vllm-omni":
+        raise WspxError(f"engine = 'vllm-omni': {why.split(';')[0]}")
+    return (None, why) if why else (python, "")
+
+
+def _start_omni(lab: Any, python: str) -> Any:
+    """vLLM-Omni beside this lab, serving the base pipeline: the lab's copy stays in host
+    memory, its blocks run on the GPU one at a time."""
+    import atexit
+    import tempfile
+
+    from wspx.lab.engines.omni import OmniRenderer, options_for
+
+    if lab.source_dir is None:
+        raise RuntimeError("vLLM-Omni serves a pipeline folder; this pipeline has none")
+    options, _ = options_for(lab.pipe)
+    root = Path(tempfile.mkdtemp(prefix="wspx-omni-"))
+    renderer = OmniRenderer(python, root, options=options)
+    atexit.register(renderer.close)  # a lab that ends any way frees vLLM-Omni's GPU memory
+    if not lab.tree.state.tensors():  # edited weights load at the first render
+        renderer.serve(lab.tree_key(), Path(lab.source_dir))
+    lab.renderer = renderer
+    lab.engine.notes.append(renderer.describe())
+    print(f"wspx lab: {renderer.describe()}", file=sys.stderr, flush=True)
+    return renderer
 
 
 def _skeleton(args: Any, config: Any, engine_plan: Any) -> tuple[Any, Any, Any]:

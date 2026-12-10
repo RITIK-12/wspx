@@ -673,15 +673,16 @@ def export_patch(
     }
 
 
-def apply_patch(base: Path, patch_dir: Path, out: Path) -> dict[str, Any]:
+def apply_patch(base: Path, patch_dir: Path, out: Path, *, link: bool = False) -> dict[str, Any]:
     """The base checkpoint with a patch in it, in ``out``: shards the patch touches are
-    rewritten, the rest copied. Every patched tensor's hash is checked against the manifest."""
+    rewritten, the rest copied (``link``: linked to the base's files). Every patched tensor's
+    hash is checked against the manifest."""
     from safetensors import safe_open
     from safetensors.torch import load_file
 
     manifest = json.loads((patch_dir / MANIFEST).read_text())
     if manifest.get("format") == PIPELINE_PATCH_FORMAT:
-        return _apply_pipeline_patch(base, patch_dir, out, manifest)
+        return _apply_pipeline_patch(base, patch_dir, out, manifest, link=link)
     if manifest.get("format") != PATCH_FORMAT:
         raise WspxError(f"{patch_dir}: not a wspx patch ({manifest.get('format')})")
     src = checkpoint.read_source(base)
@@ -702,7 +703,7 @@ def apply_patch(base: Path, patch_dir: Path, out: Path) -> dict[str, Any]:
     new_only = [n for n in entries if n not in where]
     for item in src.path.iterdir():
         if item.is_file() and item.name not in touched and not (out / item.name).exists():
-            shutil.copy2(item, out / item.name)
+            _place(item, out / item.name, link=link)
     checked = 0
     for fname in sorted(touched):
         with safe_open(str(src.path / fname), framework="pt") as fh:
@@ -774,17 +775,26 @@ def _components(model: torch.nn.Module) -> list[str]:
     return list(getattr(model, "components", {}))
 
 
-def _copy_pipeline_files(source: Path, out: Path, components: list[str]) -> None:
-    """Everything in the pipeline folder that is not a component the lab holds:
-    ``model_index.json``, the scheduler, the tokenizer."""
+def _copy_pipeline_files(
+    source: Path, out: Path, components: list[str], *, link: bool = False
+) -> None:
+    """Everything in the pipeline folder that is not one of ``components``:
+    ``model_index.json``, the scheduler, the tokenizer (``link``: linked, not copied)."""
     out.mkdir(parents=True, exist_ok=True)
     for item in sorted(source.iterdir()):
         if item.name.startswith(".") or item.name in components:
             continue
-        if item.is_dir():
-            shutil.copytree(item, out / item.name, dirs_exist_ok=True)
-        else:
-            shutil.copy2(item, out / item.name)
+        _place(item, out / item.name, link=link)
+
+
+def _place(item: Path, target: Path, *, link: bool) -> None:
+    """A file or folder of the base in the output: a link to it, or a copy."""
+    if link:
+        os.symlink(item.resolve(), target, target_is_directory=item.is_dir())
+    elif item.is_dir():
+        shutil.copytree(item, target, dirs_exist_ok=True)
+    else:
+        shutil.copy2(item, target)
 
 
 def export_pipeline_merged(
@@ -864,16 +874,16 @@ def export_pipeline_patch(
 
 
 def _apply_pipeline_patch(
-    base: Path, patch_dir: Path, out: Path, manifest: dict[str, Any]
+    base: Path, patch_dir: Path, out: Path, manifest: dict[str, Any], *, link: bool = False
 ) -> dict[str, Any]:
     components = list(manifest.get("components", []))
     missing = [c for c in components if not (base / c).is_dir()]
     if missing:
         raise WspxError(f"the base pipeline has no {missing[0]}/: is it the one this was made on?")
-    _copy_pipeline_files(base, out, components)
+    _copy_pipeline_files(base, out, components, link=link)
     tensors = shards = 0
     for name in components:
-        info = apply_patch(base / name, patch_dir / name, out / name)
+        info = apply_patch(base / name, patch_dir / name, out / name, link=link)
         tensors += int(info["tensors"])
         shards += int(info["shards"])
     return {"path": str(out), "tensors": tensors, "shards": shards, "components": components}
