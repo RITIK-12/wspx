@@ -392,7 +392,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--dtype", default="bfloat16")
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--host", default="0.0.0.0", help="127.0.0.1 for a lab on the user's own machine"
+    )
     parser.add_argument("--lease", type=float, default=DEFAULT_LEASE_S)
+    parser.add_argument("--revision", default=None)
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help="fetch the model when it is not cached (a local lab; the cloud downloads first)",
+    )
+    parser.add_argument(
+        "--engine", choices=("auto", "hf"), default="auto", help="hf: transformers generates"
+    )
     args = parser.parse_args(argv)
 
     import uvicorn
@@ -404,22 +416,30 @@ def main(argv: list[str] | None = None) -> None:
     workdir = Path(args.workdir)
     if args.snapshot:
         extract(store.objects.get(args.snapshot), workdir)
+    config = WspxConfig.discover(workdir)
+    if args.engine == "hf":  # as a cloud session gets the lab image without vLLM
+        config = config.model_copy(update={"lab": config.lab.model_copy(update={"engine": "hf"})})
     lab = open_lab(
         store,
         model=args.model,
         session=args.session,
         branch=args.branch,
         workdir=workdir,
-        config=WspxConfig.discover(workdir),
+        config=config,
         dtype=args.dtype,
         trust_remote_code=args.trust_remote_code,
+        revision=args.revision,
+        local_only=not args.download,
         scratch=bool(args.snapshot),
     )
     server = LabServer(lab, lease_s=args.lease, token=os.environ.get("WSPX_LAB_TOKEN"))
-    server.network = network_check()
-    print(f"wspx lab: outbound network {server.network}", file=sys.stderr, flush=True)
+    if args.host == "127.0.0.1":  # a lab on the user's own machine has its network
+        server.network = "this machine's own (a local lab)"
+    else:
+        server.network = network_check()
+        print(f"wspx lab: outbound network {server.network}", file=sys.stderr, flush=True)
     server.watchdog()
-    uvicorn.run(server.app(), host="0.0.0.0", port=args.port, log_level="warning")
+    uvicorn.run(server.app(), host=args.host, port=args.port, log_level="warning")
 
 
 def open_lab(

@@ -389,6 +389,26 @@ def build_app(engine_argv: list[str], token: str) -> Any:
     return app
 
 
+def exit_with_parent(interval: float = 2.0) -> None:
+    """Stop this worker, and the engine processes it started, once the lab that started it is
+    gone: a lab killed outright (SIGKILL, a crash) cannot stop them itself, and they would
+    keep holding the GPU. The worker leads its own process group (the lab starts it so)."""
+    import signal
+    import threading
+
+    parent = os.getppid()
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(interval)
+        if hasattr(os, "killpg") and os.getpgid(0) == os.getpid():
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpid(), signal.SIGTERM)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     split = argv.index("--") if "--" in argv else len(argv)
@@ -400,6 +420,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(ours)
     with open(args.token_file) as fh:
         token = fh.read().strip()
+    exit_with_parent()
 
     import uvicorn
 

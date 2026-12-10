@@ -132,3 +132,51 @@ class TestLocalGateway:
             _, gateway = local_stack(tmp_path / "store", port=free_port(), token="t")
             with pytest.raises(WspxError, match="could not listen"):
                 serve_in_thread(create_gateway(gateway), port, name="gateway", timeout=5)
+
+
+class TestProcessBackend:
+    def test_a_lab_runs_in_its_own_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from wspx.control.backend import ProcessBackend
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-reach-the-lab")
+        path = tiny_checkpoint(tmp_path / "m")
+        store = Store(tmp_path / "store")
+        backend = ProcessBackend(store.root, ready_timeout=180)
+        record = SessionRecord(id="s_proc", model=str(path), dtype="float32", engine="hf")
+        lab = backend.start_lab(record)
+        try:
+            result = lab.call("arch", {}, "c_1", {})
+            assert result["ok"], result
+            assert result.get("fingerprint")
+            health = lab.client.get("/health").json()
+            assert health["network"] == "this machine's own (a local lab)"
+        finally:
+            backend.stop_all()
+        with pytest.raises(httpx.HTTPError):
+            httpx.get(str(lab.client.base_url) + "/health", timeout=2)
+
+    def test_a_lab_that_cannot_load_says_why(self, tmp_path: Path) -> None:
+        from wspx.control.backend import ProcessBackend
+
+        store = Store(tmp_path / "store")
+        backend = ProcessBackend(store.root, ready_timeout=120)
+        record = SessionRecord(id="s_bad", model=str(tmp_path / "missing"), engine="hf")
+        with pytest.raises(RuntimeError, match="lab exited while loading"):
+            backend.start_lab(record)
+
+
+def test_lab_env_keeps_secrets_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wspx.control.backend import lab_env
+
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setenv("WSPX_COMPAT_BOX_KEY", "y")
+    monkeypatch.setenv("WSPX_COMPAT_BOX_URL", "http://box")
+    monkeypatch.setenv("HF_TOKEN", "hf")
+    env = lab_env({"WSPX_LAB_TOKEN": "t"})
+    assert "OPENAI_API_KEY" not in env
+    assert "WSPX_COMPAT_BOX_KEY" not in env
+    assert env["WSPX_COMPAT_BOX_URL"] == "http://box"
+    assert env["HF_TOKEN"] == "hf"
+    assert env["WSPX_LAB_TOKEN"] == "t"

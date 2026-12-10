@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -249,7 +256,8 @@ class LocalBackend:
         self.store_root = Path(store_root)
         self.lab_factory = lab_factory
         self.runner_factory = runner_factory
-        self.labs: list[InProcessLab] = []
+        self.labs: list[Any] = []
+        """InProcessLab, or HttpLab for a ProcessBackend."""
         self.runners: list[ThreadRunner] = []
 
     def start_lab(
@@ -289,6 +297,139 @@ class LocalBackend:
         n = len(self.labs)
         self.labs.clear()
         return n
+
+
+SECRET_ENV = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "WSPX_TOKEN",
+    "WSPX_API_TOKEN",
+    "WSPX_GATEWAY_SECRET",
+    "WSPX_ADMIN_TOKEN",
+)
+"""Kept from a local lab's environment: the lab runs the driver's and the project's code,
+and only the gateway holds provider keys (``HF_TOKEN`` stays: the lab downloads the model)."""
+
+
+def lab_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """This process's environment without its secrets, plus ``extra``."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in SECRET_ENV and not (k.startswith("WSPX_COMPAT_") and k.endswith("_KEY"))
+    }
+    return {**env, **(extra or {})}
+
+
+class ProcessBackend(LocalBackend):
+    """Each session's lab in its own process on this machine (``wspx up``): a lab that crashes
+    or runs out of memory takes only itself down, stopping it frees its memory and stops its
+    vLLM, and it never sees the provider keys. Drivers stay threads: they only make HTTP
+    calls through the gateway."""
+
+    def __init__(
+        self,
+        store_root: str | Path,
+        *,
+        python: str | None = None,
+        ready_timeout: float = 3600.0,
+        **kw: Any,
+    ) -> None:
+        super().__init__(store_root, **kw)
+        self.python = python or sys.executable
+        self.ready_timeout = ready_timeout
+        """Long: a lab downloads its model before it serves."""
+
+    def start_lab(
+        self, record: SessionRecord, cancelled: Callable[[], bool] = lambda: False
+    ) -> LabHandle:
+        from wspx import procs
+
+        root = Path(tempfile.mkdtemp(prefix=f"wspx-{record.id}-"))
+        port = _free_port()
+        token = secrets.token_urlsafe(24)
+        args = [
+            self.python,
+            "-m",
+            "wspx.lab.server",
+            "--model",
+            record.model,
+            "--session",
+            record.id,
+            "--store",
+            str(self.store_root),
+            "--overlay",
+            str(root / "overlay"),
+            "--workdir",
+            str(root / "work"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--dtype",
+            record.dtype,
+            "--download",
+        ]
+        if record.revision:
+            args += ["--revision", record.revision]
+        if record.branch:
+            args += ["--branch", record.branch]
+        if record.snapshot:
+            args += ["--snapshot", record.snapshot]
+        if record.trust_remote_code:
+            args.append("--trust-remote-code")
+        if record.engine == "hf":
+            args += ["--engine", "hf"]
+        (root / "work").mkdir()
+        log_path = root / "lab.log"
+        log = log_path.open("wb")
+        proc = subprocess.Popen(
+            args,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=lab_env({"WSPX_LAB_TOKEN": token}),
+            **procs.group_kwargs(),
+        )
+
+        def stop() -> None:
+            procs.stop(proc, timeout=30)
+            procs.terminate(proc, force=True)
+            log.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+        lab = HttpLab(f"http://127.0.0.1:{port}", None, lab_token=token, on_stop=stop)
+        deadline = time.monotonic() + self.ready_timeout
+        while True:
+            if cancelled():
+                lab.stop()
+                raise LabCancelled(f"{record.id}'s lab was stopped while it started")
+            if proc.poll() is not None:
+                tail = log_path.read_bytes()[-2000:].decode(errors="replace")
+                lab.stop()
+                raise RuntimeError(f"lab exited while loading: {tail}")
+            try:
+                if lab.client.get("/health", timeout=5).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            if time.monotonic() > deadline:
+                lab.stop()
+                raise RuntimeError(
+                    f"lab did not become ready in {self.ready_timeout / 60:.0f} minutes"
+                )
+            time.sleep(0.5)
+        self.labs.append(lab)
+        return lab
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port: int = s.getsockname()[1]
+        return port
 
 
 def _load_lab(record: SessionRecord, store: Any) -> Any:
