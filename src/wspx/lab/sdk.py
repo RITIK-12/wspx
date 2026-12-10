@@ -101,6 +101,7 @@ def open_lab(
             revision=revision,
             dtype=dtype,
             trust_remote_code=trust_remote_code,
+            device=device or cfg.lab.device,
             attn_implementation=cfg.model.attn_implementation,
             experts_implementation=cfg.model.experts_implementation,
         )
@@ -168,7 +169,9 @@ def _open_from_checkpoint(
         experts_implementation=cfg.model.experts_implementation,
     )
     assert loaded.path is not None
-    where = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    from wspx.lab import devices
+
+    where = devices.default(device or cfg.lab.device)
     served = Served.open(loaded.model, loaded.path, keep_scales=cfg.model.quant_scales == "keep")
     reader = CheckpointReader(
         loaded.model,

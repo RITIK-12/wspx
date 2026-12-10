@@ -40,7 +40,7 @@ from wspx.errors import (
     WspxError,
 )
 from wspx.handles import HandleTable
-from wspx.lab import analysis, export, merge, results
+from wspx.lab import analysis, devices, export, merge, results
 from wspx.lab import ops as op_registry
 from wspx.lab import patch as deltas_mod
 from wspx.lab.check import (
@@ -972,8 +972,7 @@ class Lab:
                 keep=EXPERT_UNITS_KEPT,
             )
         except (RuntimeError, GrepError) as exc:  # the direction is kept either way
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            devices.empty_cache()
             writers = (
                 f"  not ranked ({type(exc).__name__}: {str(exc)[:160]}); "
                 f"rank them with grep '{ranking}' over a narrower scope"

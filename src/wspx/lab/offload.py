@@ -10,7 +10,6 @@ weights; a forward pass costs one trip of the stacks over PCIe.
 
 from __future__ import annotations
 
-import gc
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -18,6 +17,8 @@ from typing import Any, NamedTuple
 
 import torch
 from torch import nn
+
+from wspx.lab import devices
 
 STACK_SHARE = 0.05
 """A ``ModuleList`` is a layer stack when it holds at least this share of the weights."""
@@ -131,6 +132,8 @@ def stream(
                     p.data = host.pin_memory() if pin and torch.cuda.is_available() else host
     if torch.cuda.is_available():
         torch.cuda.empty_cache()  # what moved off is free for vLLM
+    elif devices.mps_available():
+        torch.mps.empty_cache()
     out = Streamed(model, device, blocks, weights=weights)
     index = {id(b): i for i, b in enumerate(blocks)}
 
@@ -215,9 +218,7 @@ def device_of(model: nn.Module) -> torch.device:
 def release_gpu() -> None:
     """Give back the GPU memory torch's allocator keeps cached: vLLM shares the GPU, and
     what a probe left cached is not there for its next push."""
-    if torch.cuda.is_available():
-        gc.collect()
-        torch.cuda.empty_cache()
+    devices.empty_cache()
 
 
 class _Saved(NamedTuple):

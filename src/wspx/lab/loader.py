@@ -92,12 +92,19 @@ def load_hf(
     attn_implementation: str | None = None,
     experts_implementation: str | None = None,
 ) -> Loaded:
-    """Load a causal LM, a vision-language model or any AutoModel, and fingerprint it."""
+    """Load a causal LM, a vision-language model or any AutoModel, and fingerprint it.
+
+    ``device``: where it loads (:mod:`wspx.lab.devices`; default CUDA, then MPS, then CPU)."""
     from transformers import AutoConfig
+
+    from wspx.lab import devices
 
     path = resolve_source(source, revision=revision, local_only=local_only)
     config = AutoConfig.from_pretrained(str(path), trust_remote_code=trust_remote_code)
-    torch_dtype = DTYPES.get(dtype, "auto")
+    where = devices.device_map(device)
+    torch_dtype: Any = DTYPES.get(dtype, "auto")
+    if isinstance(torch_dtype, torch.dtype):
+        torch_dtype = devices.supported_dtype(torch_dtype, where if where != "auto" else None)
     auto = _auto_class(config)
     with torch.device("meta"):
         skeleton = auto.from_config(config, trust_remote_code=trust_remote_code)
@@ -107,7 +114,7 @@ def load_hf(
             str(path),
             dtype=torch_dtype,
             trust_remote_code=trust_remote_code,
-            device_map=device or ("auto" if torch.cuda.is_available() else None),
+            device_map=where,
             output_loading_info=True,
             **({"attn_implementation": attn_implementation} if attn_implementation else {}),
             **(

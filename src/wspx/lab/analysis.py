@@ -315,7 +315,8 @@ def _held_out_separation(
     n_p, n_n = pos.shape[0], neg.shape[0]
     if n_p < 2 or n_n < 2:
         return None, None
-    pos, neg = pos.double(), neg.double()
+    # float64 on the host: MPS has no float64, and these are a few vectors
+    pos, neg = pos.detach().cpu().double(), neg.detach().cpu().double()
     sum_p, sum_n = pos.sum(0), neg.sum(0)
     mean_p, mean_n = sum_p / n_p, sum_n / n_n
     rest_p = (sum_p - pos) / (n_p - 1)  # each positive's side without it

@@ -182,6 +182,9 @@ class LabSection(_Section):
     edits in) and transformers otherwise, saying why. Probes (trace, activations, contrast,
     grep) always use transformers."""
     vllm: VllmSection = Field(default_factory=VllmSection)
+    device: str = Field(default="auto", pattern=r"^(auto|cpu|mps|cuda(:\d+)?)$")
+    """Where transformers holds the lab's model: ``auto`` is CUDA, then Apple's MPS, then
+    the CPU; or ``cpu``, ``mps``, ``cuda``, ``cuda:N``. ``WSPX_DEVICE`` overrides ``auto``."""
     cpu: float | None = Field(default=None, gt=0)
     """CPU cores reserved for the lab (transformers decoding is CPU-bound: one kernel launch
     per op per token). Unset: 4 with a GPU, Modal's default without."""

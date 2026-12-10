@@ -465,6 +465,7 @@ def open_lab(
             dtype=dtype,
             trust_remote_code=trust_remote_code,
             local_only=local_only,
+            device=config.lab.device,
             attn_implementation=config.model.attn_implementation,
             experts_implementation=config.model.experts_implementation,
         )
