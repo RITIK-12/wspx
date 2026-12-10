@@ -1363,28 +1363,38 @@ def clone(
 def serve(
     store: Annotated[Path, typer.Option("--store")] = Path("wspx-store"),
     port: Annotated[int, typer.Option("--port")] = 8765,
+    gateway_port: Annotated[
+        int | None, typer.Option("--gateway-port", help="default: the port after --port")
+    ] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="WSPX_TOKEN")] = None,
 ) -> None:
-    """Run the control plane locally with in-process labs (needs the lab extra)."""
+    """Run the control plane and the gateway locally, with in-process labs (needs the lab
+    extra). Provider keys come from the environment (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...)."""
     import secrets
 
     import uvicorn
 
-    from wspx.auth import new_secret
-    from wspx.control.app import ControlSettings, create_app
+    from wspx.control.app import create_app
     from wspx.control.backend import LocalBackend
+    from wspx.control.local import HOST, local_stack, serve_in_thread
+    from wspx.gateway.app import create_app as create_gateway
 
     token = token or "wspx_" + secrets.token_urlsafe(18)
-    url = f"http://127.0.0.1:{port}"
-    settings = ControlSettings(
-        store_root=str(store), api_token=token, secret=new_secret(), public_url=url
-    )
+    gateway_port = gateway_port or port + 1
+    settings, gateway = local_stack(store, port=port, token=token, gateway_port=gateway_port)
+    try:
+        serve_in_thread(create_gateway(gateway), gateway_port, name="gateway")
+    except WspxError as exc:
+        _fail(exc)
+        return
+    keys = ", ".join(sorted(gateway.keys)) or "none (set ANTHROPIC_API_KEY and the like)"
+    typer.echo(f"wspx gateway on {settings.gateway_url} (provider keys: {keys})")
     cfg = cli_config.load()
-    cfg.url, cfg.token = url, token
+    cfg.url, cfg.token = settings.public_url, token
     cli_config.save(cfg)
-    typer.echo(f"wspx control plane on {url} (token saved to {cli_config.path()})")
+    typer.echo(f"wspx control plane on {settings.public_url} (token saved to {cli_config.path()})")
     uvicorn.run(
-        create_app(settings, LocalBackend(store)), host="127.0.0.1", port=port, log_level="warning"
+        create_app(settings, LocalBackend(store)), host=HOST, port=port, log_level="warning"
     )
 
 

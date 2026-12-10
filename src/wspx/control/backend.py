@@ -211,6 +211,11 @@ class InProcessLab:
 
     def stop(self) -> None:
         self.client.close()
+        # a vLLM worker beside the lab is its own process: it would outlive the lab
+        engine = getattr(getattr(self.server, "lab", None), "engine", None)
+        close = getattr(engine, "close", None)
+        if callable(close):
+            close()
 
 
 class ThreadRunner:
@@ -287,36 +292,30 @@ class LocalBackend:
 
 
 def _load_lab(record: SessionRecord, store: Any) -> Any:
+    """The session's lab, opened as cloud labs open theirs (:func:`wspx.lab.server.open_lab`),
+    fetching the model when it is not cached yet."""
     from wspx.config import WspxConfig
-    from wspx.lab.ir.capture import build_ir
-    from wspx.lab.loader import load_hf
-    from wspx.lab.sdk import _cached_ir, _save_ir
-    from wspx.lab.session import Lab
+    from wspx.lab.server import open_lab
 
     workdir = project_workdir(record, store)
-    loaded = load_hf(
-        record.model,
-        revision=record.revision,
-        dtype=record.dtype,
-        trust_remote_code=record.trust_remote_code,
-    )
-    ir = _cached_ir(store, loaded.fingerprint)
-    if ir is None:
-        ir = build_ir(loaded.model, fingerprint=loaded.fingerprint, hash_params=False)
-        _save_ir(store, ir)
-    record.fingerprint = loaded.fingerprint
-    return Lab(
-        loaded.model,
-        ir,
+    config = WspxConfig.discover(workdir) if workdir else WspxConfig()
+    if record.engine == "hf":  # as a cloud session gets the lab image without vLLM
+        config = config.model_copy(update={"lab": config.lab.model_copy(update={"engine": "hf"})})
+    lab = open_lab(
         store,
+        model=record.model,
         session=record.id,
         branch=record.branch,
-        tokenizer=loaded.tokenizer,
-        base_reader=loaded.base_reader if loaded.readable else None,
         workdir=workdir,
-        config=WspxConfig.discover(workdir) if workdir else None,
+        config=config,
+        dtype=record.dtype,
+        trust_remote_code=record.trust_remote_code,
+        revision=record.revision,
+        local_only=False,
         scratch=workdir is not None,
     )
+    record.fingerprint = lab.ir.fingerprint
+    return lab
 
 
 def project_workdir(record: SessionRecord, store: Any) -> Path | None:

@@ -117,6 +117,16 @@ class GatewayConfig:
 
     @classmethod
     def from_env(cls) -> GatewayConfig:
+        return cls.with_env_keys(
+            secret=os.environ["WSPX_GATEWAY_SECRET"],
+            admin_token=os.environ["WSPX_ADMIN_TOKEN"],
+            ledger_path=os.environ.get("WSPX_LEDGER", "/ledger/ledger.db"),
+        )
+
+    @classmethod
+    def with_env_keys(cls, *, secret: str, admin_token: str, ledger_path: str) -> GatewayConfig:
+        """Provider keys and ``openai-compatible`` endpoints from the environment
+        (``ANTHROPIC_API_KEY``, ``WSPX_COMPAT_<NAME>_URL`` and the rest)."""
         keys = {}
         for provider, names in KEY_ENV.items():
             for name in names:
@@ -129,9 +139,9 @@ class GatewayConfig:
                 label = name[len("WSPX_COMPAT_") : -len("_URL")].lower()
                 compat[label] = (value, os.environ.get(f"WSPX_COMPAT_{label.upper()}_KEY"))
         return cls(
-            secret=os.environ["WSPX_GATEWAY_SECRET"],
-            admin_token=os.environ["WSPX_ADMIN_TOKEN"],
-            ledger_path=os.environ.get("WSPX_LEDGER", "/ledger/ledger.db"),
+            secret=secret,
+            admin_token=admin_token,
+            ledger_path=ledger_path,
             keys=keys,
             compat=compat,
             allow_server_tools=os.environ.get("WSPX_ALLOW_SERVER_TOOLS", "") == "1",

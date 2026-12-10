@@ -398,17 +398,61 @@ def main(argv: list[str] | None = None) -> None:
     import uvicorn
 
     from wspx.config import WspxConfig
-    from wspx.lab.ir.capture import build_ir
-    from wspx.lab.loader import load_hf
-    from wspx.lab.media import probe_inputs
-    from wspx.lab.sdk import _cached_ir, _save_ir
     from wspx.project import extract
 
     store: Store = OverlayStore(args.store, args.overlay)
     workdir = Path(args.workdir)
     if args.snapshot:
         extract(store.objects.get(args.snapshot), workdir)
-    config = WspxConfig.discover(workdir)
+    lab = open_lab(
+        store,
+        model=args.model,
+        session=args.session,
+        branch=args.branch,
+        workdir=workdir,
+        config=WspxConfig.discover(workdir),
+        dtype=args.dtype,
+        trust_remote_code=args.trust_remote_code,
+        scratch=bool(args.snapshot),
+    )
+    server = LabServer(lab, lease_s=args.lease, token=os.environ.get("WSPX_LAB_TOKEN"))
+    server.network = network_check()
+    print(f"wspx lab: outbound network {server.network}", file=sys.stderr, flush=True)
+    server.watchdog()
+    uvicorn.run(server.app(), host="0.0.0.0", port=args.port, log_level="warning")
+
+
+def open_lab(
+    store: Store,
+    *,
+    model: str,
+    session: str,
+    branch: str | None = None,
+    workdir: Path | None = None,
+    config: Any = None,
+    dtype: str = "bfloat16",
+    trust_remote_code: bool = False,
+    revision: str | None = None,
+    local_only: bool = True,
+    scratch: bool = False,
+) -> Lab:
+    """Load the model and open its lab: the one path cloud labs (:func:`main`) and local
+    ones (``wspx serve``) share, so both get the processor, the checkpoint folder, the
+    ``[lab]`` engine and the model's attention and experts settings."""
+    from wspx.config import WspxConfig
+    from wspx.lab.ir.capture import build_ir
+    from wspx.lab.loader import load_hf
+    from wspx.lab.media import probe_inputs
+    from wspx.lab.sdk import _cached_ir, _save_ir
+
+    config = config or WspxConfig()
+    args = argparse.Namespace(
+        model=model,
+        dtype=dtype,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
+        local_only=local_only,
+    )
     engine_plan, why_not, sizes, on_disk = _plan_engines(config, args)
     weights = served = None
     if engine_plan is not None:
@@ -416,10 +460,11 @@ def main(argv: list[str] | None = None) -> None:
         loaded, weights, served = _skeleton(args, config, engine_plan)
     else:
         loaded = load_hf(
-            args.model,
-            dtype=args.dtype,
-            trust_remote_code=args.trust_remote_code,
-            local_only=True,
+            model,
+            revision=revision,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            local_only=local_only,
             attn_implementation=config.model.attn_implementation,
             experts_implementation=config.model.experts_implementation,
         )
@@ -436,14 +481,14 @@ def main(argv: list[str] | None = None) -> None:
         loaded.model,
         ir,
         store,
-        session=args.session,
-        branch=args.branch,
+        session=session,
+        branch=branch,
         tokenizer=loaded.tokenizer,
         base_reader=loaded.base_reader if loaded.readable else None,
         workdir=workdir,
         config=config,
         processor=loaded.processor,
-        scratch=bool(args.snapshot),
+        scratch=scratch,
         source_dir=loaded.path,
         weights=weights,
         served=served,
@@ -462,11 +507,7 @@ def main(argv: list[str] | None = None) -> None:
     if why_not:
         lab.engine.notes.append(why_not)
         print(f"wspx lab: transformers generates: {why_not}", file=sys.stderr, flush=True)
-    server = LabServer(lab, lease_s=args.lease, token=os.environ.get("WSPX_LAB_TOKEN"))
-    server.network = network_check()
-    print(f"wspx lab: outbound network {server.network}", file=sys.stderr, flush=True)
-    server.watchdog()
-    uvicorn.run(server.app(), host="0.0.0.0", port=args.port, log_level="warning")
+    return lab
 
 
 def _skeleton(args: Any, config: Any, engine_plan: Any) -> tuple[Any, Any, Any]:
@@ -479,9 +520,10 @@ def _skeleton(args: Any, config: Any, engine_plan: Any) -> tuple[Any, Any, Any]:
 
     loaded = load_skeleton(
         args.model,
+        revision=args.revision,
         dtype=args.dtype,
         trust_remote_code=args.trust_remote_code,
-        local_only=True,
+        local_only=args.local_only,
         attn_implementation=config.model.attn_implementation,
         experts_implementation=config.model.experts_implementation,
     )
@@ -512,14 +554,18 @@ def _plan_engines(config: Any, args: Any) -> tuple[Any, str, tuple[int, int, int
     from wspx.lab.engines.vllm import plan as plan_engine
     from wspx.lab.loader import float_sizes, resolve_source
 
-    path = resolve_source(args.model, local_only=True)
+    path = resolve_source(args.model, revision=args.revision, local_only=args.local_only)
     if config.lab.engine == "auto":
         ok, why = can_serve(path)
         if not ok:
             return None, why, (0, 0, 0), 0
     on_disk = sum(f.stat().st_size for f in path.glob("*.safetensors"))
     sizes = float_sizes(
-        args.model, dtype=args.dtype, trust_remote_code=args.trust_remote_code, local_only=True
+        args.model,
+        revision=args.revision,
+        dtype=args.dtype,
+        trust_remote_code=args.trust_remote_code,
+        local_only=args.local_only,
     )
     _, outside, largest = sizes
     try:
