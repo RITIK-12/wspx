@@ -13,11 +13,17 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from wspx.errors import IntegrityError, StoreError
+from wspx.paths import WINDOWS, long_path
+
+REPLACE_TRIES = 20
+"""On Windows a file another process holds open cannot be replaced for a moment (a reader,
+an indexer, an antivirus scan): the rename is tried again, 50 ms apart."""
 
 OID_PREFIX = "sha256:"
 _OID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -45,6 +51,7 @@ def canonical_json(obj: Any) -> bytes:
 
 
 def atomic_write(path: Path, data: bytes) -> None:
+    path = long_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -52,10 +59,22 @@ def atomic_write(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def replace(src: str | Path, dst: str | Path) -> None:
+    """``os.replace``, tried again on Windows while another process holds ``dst`` open."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not WINDOWS or attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05)
 
 
 class ObjectStore:
@@ -66,7 +85,7 @@ class ObjectStore:
         if not is_oid(oid):
             raise StoreError(f"not an object id: {oid!r}")
         hexd = oid[len(OID_PREFIX) :]
-        return self.root / hexd[:2] / hexd[2:]
+        return long_path(self.root / hexd[:2] / hexd[2:])
 
     def put(self, data: bytes) -> str:
         oid = oid_of(data)

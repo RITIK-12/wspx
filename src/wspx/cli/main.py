@@ -1361,7 +1361,9 @@ def clone(
 
 @app.command()
 def serve(
-    store: Annotated[Path, typer.Option("--store")] = Path("wspx-store"),
+    store: Annotated[
+        Path | None, typer.Option("--store", help="default: the platform's data folder")
+    ] = None,
     port: Annotated[int, typer.Option("--port")] = 8765,
     gateway_port: Annotated[
         int | None, typer.Option("--gateway-port", help="default: the port after --port")
@@ -1378,7 +1380,9 @@ def serve(
     from wspx.control.backend import LocalBackend
     from wspx.control.local import HOST, local_stack, serve_in_thread
     from wspx.gateway.app import create_app as create_gateway
+    from wspx.paths import local_store
 
+    store = store or local_store()
     token = token or "wspx_" + secrets.token_urlsafe(18)
     gateway_port = gateway_port or port + 1
     settings, gateway = local_stack(store, port=port, token=token, gateway_port=gateway_port)
