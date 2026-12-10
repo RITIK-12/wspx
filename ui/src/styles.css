@@ -443,3 +443,17 @@ tr.failed td { color: var(--danger); }
 .run-form input[type="number"] { width: 4.5em; }
 .run-out { width: 100%; white-space: pre-wrap; background: var(--sunk); padding: 8px; border-radius: 6px; }
 .full-records { border-left: 2px solid var(--line); padding-left: 8px; margin-top: 6px; }
+
+/* renders of a diffusion model, side by side */
+.renders { display: flex; flex-direction: column; gap: 10px; }
+.renders-split { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.renders-body { display: flex; flex-direction: column; gap: 10px; padding: 12px; min-width: 0; }
+.renders-head { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.renders-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.renders-pair.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.renders-pane { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.renders-pane figcaption { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.renders-media { width: 100%; height: auto; border-radius: 6px; background: #000; }
+.renders-controls input[type="range"] { flex: 1; }
+.renders-frame { font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 720px) { .renders-pair.two { grid-template-columns: minmax(0, 1fr); } }

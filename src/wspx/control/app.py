@@ -514,6 +514,20 @@ def create_app(
     def runs(sid: str) -> dict[str, Any]:
         return views.runs(store, _fp(sid), sid, grading=manager.grading)
 
+    @app.get("/api/sessions/{sid}/renders", dependencies=[Depends(user)])
+    def session_renders(sid: str) -> dict[str, Any]:
+        return views.renders(store, _fp(sid), sid)
+
+    @app.get("/api/sessions/{sid}/renders/{oid}", dependencies=[Depends(user)])
+    def render_media(sid: str, oid: str) -> Response:
+        """A video or picture of one of this session's renders."""
+        kind = guarded(lambda: views.render_object(store, _fp(sid), sid, oid))
+        return Response(
+            store.objects.get(oid),
+            media_type=kind,
+            headers={"cache-control": "private, max-age=86400, immutable"},
+        )
+
     @app.post("/api/sessions/{sid}/runs", dependencies=[Depends(user)])
     async def post_run(sid: str, request: Request) -> dict[str, Any]:
         """Results from a scorer outside wspx, in the run shape (suite, tree, checks): they

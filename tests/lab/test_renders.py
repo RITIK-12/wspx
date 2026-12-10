@@ -120,6 +120,39 @@ class TestRender:
         assert "on edited tree" in after.summary
         assert after.data["video"]["oid"] != before.data["video"]["oid"]
 
+    def test_the_ui_lists_renders_of_the_same_inputs_by_weights(self, lab: Any) -> None:
+        from wspx.control import views
+        from wspx.errors import StoreError
+        from wspx.store import short
+
+        base = lab.render("an anime cat", image="examples/first.png", preset="tiny")
+        lab.edit.scale("proj_out", factor=3.0)
+        edited = lab.render("an anime cat", image="examples/first.png", preset="tiny")
+        lab.commit("Scale proj_out")
+        lab.render("a cat turns", image="examples/first.png", preset="tiny")
+        fp = lab.ir.fingerprint
+        groups = views.renders(lab.store, fp, lab.session)["groups"]
+        assert [g["prompt"] for g in groups] == ["a cat turns", "an anime cat"]
+        cat = groups[1]
+        assert cat["inputs"] == {"image": "examples/first.png"}
+        assert [r["base"] for r in cat["renders"]] == [True, False]
+        assert cat["renders"][0]["labels"] == ["base"]
+        assert cat["renders"][1]["labels"] == [short(lab.log().data["commits"][0])]
+        assert cat["renders"][1]["video"] == edited.data["video"]["oid"]
+        video = base.data["video"]["oid"]
+        assert views.render_object(lab.store, fp, lab.session, video) == "video/mp4"
+        sheet = base.data["sheet"]["oid"]
+        assert views.render_object(lab.store, fp, lab.session, sheet) == "image/png"
+        with pytest.raises(StoreError, match="not one of this session's renders"):
+            views.render_object(lab.store, fp, lab.session, "sha256:" + "0" * 64)
+        # another session sees base and commits, not this one's staged renders
+        lab.edit.scale("proj_out", factor=0.5)
+        lab.render("staged only", image="examples/first.png", preset="tiny")
+        mine = views.renders(lab.store, fp, lab.session)["groups"]
+        theirs = views.renders(lab.store, fp, "someone-else")["groups"]
+        assert "staged only" in [g["prompt"] for g in mine]
+        assert "staged only" not in [g["prompt"] for g in theirs]
+
     def test_first_and_last_image(self, lab: Any) -> None:
         result = lab.render(
             "a cat turns", image="examples/first.png", last_image="examples/last.png", preset="tiny"

@@ -6,8 +6,9 @@ import { CommitsView } from "./views/CommitsView";
 import { EvalsView } from "./views/EvalsView";
 import { TracesView } from "./views/TracesView";
 import { LabView } from "./views/LabView";
+import { RendersView } from "./views/RendersView";
 
-const TABS = ["Session", "Architecture", "Commits", "Evals", "Traces", "Lab & cost"] as const;
+const TABS = ["Session", "Architecture", "Commits", "Evals", "Renders", "Traces", "Lab & cost"] as const;
 type Tab = (typeof TABS)[number];
 
 export function App() {
@@ -132,6 +133,7 @@ export function App() {
                 {tab === "Architecture" && <ArchitectureView session={session} />}
                 {tab === "Commits" && <CommitsView session={session} />}
                 {tab === "Evals" && <EvalsView session={session} />}
+                {tab === "Renders" && <RendersView session={session} />}
                 {tab === "Traces" && <TracesView session={session} />}
                 {tab === "Lab & cost" && <LabView session={session} />}
               </section>

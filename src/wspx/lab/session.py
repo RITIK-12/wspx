@@ -1060,6 +1060,13 @@ class Lab:
                 negative=negative,
             )
             record = self._keep_render(renders.run(self.pipe, args, fps=p.fps), ident, key)
+            # who rendered it and from which files, for the UI (not part of the key)
+            record["session"] = self.session
+            record["inputs"] = {
+                k: str(v) for k, v in (("image", image), ("last_image", last_image)) if v
+            }
+            record["suite"] = suite
+            record["when"] = time.time()
             self.store.write_file(rel, json.dumps(record, sort_keys=True).encode())
         return record, cached
 

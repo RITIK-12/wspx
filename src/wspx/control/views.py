@@ -250,6 +250,86 @@ def runs(
     return {"runs": rows, "heldout_queries": count}
 
 
+def renders(store: Store, fingerprint: str | None, session: str) -> dict[str, Any]:
+    """A diffusion model's renders, grouped by what was rendered (the prompt, images,
+    preset and seed): each group has one render per weight state that rendered it, base
+    and commits labelled as in the Evals tab, newest group first. Renders on staged weights
+    show for the session that made them."""
+    history = commits(store, fingerprint, session)
+    base_key = tree_key(None, base=fingerprint or "")
+    by_tree: dict[str, list[str]] = {base_key: ["base"]}
+    for c in history["commits"]:
+        by_tree.setdefault(c["tree"], []).append(c["short"])
+    found: dict[str, dict[str, Any]] = {}
+    for key in by_tree:
+        for rel in store.glob(f"renders/{key}", "*.json"):
+            raw = store.read_file(rel)
+            if raw:
+                found[rel] = json.loads(raw)
+    for rel in store.glob("renders", "*/*.json"):
+        if rel in found:
+            continue
+        raw = store.read_file(rel)
+        record = json.loads(raw) if raw else None
+        if record is not None and record.get("session") == session:
+            found[rel] = record
+    groups: dict[str, dict[str, Any]] = {}
+    for rel, r in found.items():
+        tree = rel.split("/")[1]
+        group = groups.setdefault(
+            r["key"],
+            {
+                "key": r["key"],
+                "prompt": r["prompt"],
+                "negative": r.get("negative", ""),
+                "preset": r["preset"],
+                "seed": r["seed"],
+                "settings": r.get("settings", {}),
+                "inputs": r.get("inputs", {}),
+                "pipeline": r.get("pipeline"),
+                "renders": [],
+            },
+        )
+        group["inputs"] = group["inputs"] or r.get("inputs", {})
+        labels = by_tree.get(tree)
+        group["renders"].append(
+            {
+                "tree": tree,
+                "labels": labels or [r.get("weights") or f"staged {tree[:8]}"],
+                "base": tree == base_key,
+                "staged": labels is None,
+                "frames": r["frames"],
+                "size": r["size"],
+                "fps": r.get("fps"),
+                "finite": r.get("finite", True),
+                "stats": r.get("stats") or {},
+                "video": (r.get("video") or {}).get("oid"),
+                "image": (r.get("image") or {}).get("oid"),
+                "sheet": (r.get("sheet") or {}).get("oid"),
+                "suite": bool(r.get("suite")),
+                "when": r.get("when"),
+            }
+        )
+    out = list(groups.values())
+    for g in out:
+        g["renders"].sort(key=lambda x: (not x["base"], x.get("when") or 0))
+        g["when"] = max((x.get("when") or 0) for x in g["renders"])
+    out.sort(key=lambda g: -g["when"])
+    return {"groups": out}
+
+
+def render_object(store: Store, fingerprint: str | None, session: str, oid: str) -> str:
+    """The media type of ``oid`` when it is a video or picture of one of this session's
+    renders (as :func:`renders` lists them); a StoreError otherwise."""
+    for group in renders(store, fingerprint, session)["groups"]:
+        for r in group["renders"]:
+            if oid == r["video"]:
+                return "video/mp4"
+            if oid in (r["image"], r["sheet"]):
+                return "image/png"
+    raise StoreError(f"{oid[:16]}: not one of this session's renders")
+
+
 def _row(
     store: Store,
     run: dict[str, Any],

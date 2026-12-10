@@ -439,3 +439,44 @@ def test_a_judge_is_shown_a_renders_frames(tmp_path: Path, model: str, where: st
     assert "is it anime?" in body
     assert judge("is it anime?", "a render", model, media=[oid]) == (0.6, "ok")
     assert len(sent) == 1  # the same images and rubric are judged once
+
+
+def test_the_ui_gets_a_sessions_renders_and_only_their_media(tmp_path: Path) -> None:
+    from wspx.vcs import tree_key
+
+    client, manager = make(tmp_path)
+    with client:
+        sid = client.post("/api/sessions", json={"model": "tiny"}, headers=USER).json()["id"]
+        wait(lambda: sid in manager.labs)
+        store = manager.store
+        video = store.objects.put(b"not really an mp4")
+        sheet = store.objects.put(b"not really a png")
+        other = store.objects.put(b"an object no render holds")
+        record = {
+            "key": "k1",
+            "prompt": "a cat turns",
+            "preset": "loop",
+            "seed": 0,
+            "settings": {"steps": 20},
+            "frames": 5,
+            "size": [32, 32],
+            "fps": 4,
+            "finite": True,
+            "stats": {"motion": 3.0, "frozen": 0.0, "flicker": 0.1},
+            "sheet": {"oid": sheet},
+            "keyframes": [],
+            "video": {"oid": video},
+            "inputs": {"image": "examples/first.png"},
+            "when": 1.0,
+        }
+        base = tree_key(None, base=manager.get(sid).fingerprint or "")
+        store.write_file(f"renders/{base}/k1.json", json.dumps(record).encode())
+        groups = client.get(f"/api/sessions/{sid}/renders", headers=USER).json()["groups"]
+        assert groups[0]["prompt"] == "a cat turns"
+        assert groups[0]["renders"][0]["labels"] == ["base"]
+        got = client.get(f"/api/sessions/{sid}/renders/{video}", headers=USER)
+        assert got.status_code == 200
+        assert got.headers["content-type"] == "video/mp4"
+        assert got.content == b"not really an mp4"
+        assert client.get(f"/api/sessions/{sid}/renders/{other}", headers=USER).status_code == 400
+        assert client.get(f"/api/sessions/{sid}/renders/{video}").status_code == 401
