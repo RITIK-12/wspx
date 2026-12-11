@@ -10,8 +10,8 @@ repository-code: "https://github.com/RITIK-12/wspx"
 url: "https://ritik.io/blog/wspx/"
 repository-artifact: "https://pypi.org/project/wspx/"
 license: Apache-2.0
-version: 0.3.4
-date-released: "2026-12-09"
+version: 0.4.0
+date-released: "2026-12-10"
 keywords:
   - weight-space programming
   - model editing
