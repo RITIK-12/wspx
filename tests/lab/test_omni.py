@@ -35,6 +35,10 @@ FAKE_INIT = """
 import os
 
 import torch
+import vllm  # vLLM-Omni imports vLLM first (its patch module)
+
+if not getattr(vllm, "STAND_IN", False):  # wspx's engines/vllm.py shadowed it (seen live)
+    raise ImportError(f"vllm is {vllm.__file__}, not vLLM")
 
 
 class Out:
@@ -101,6 +105,8 @@ def fake_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
     (pkg / "__init__.py").write_text(textwrap.dedent(FAKE_INIT))
     (pkg / "inputs" / "__init__.py").write_text("")
     (pkg / "inputs" / "data.py").write_text(textwrap.dedent(FAKE_DATA))
+    (root / "vllm").mkdir()
+    (root / "vllm" / "__init__.py").write_text("STAND_IN = True\n")
     path = os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")])
     return {**os.environ, "PYTHONPATH": path}
 

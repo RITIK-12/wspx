@@ -81,7 +81,9 @@ class OmniRenderer:
         if self.serving == key and self.proc is not None and self.proc.poll() is None:
             return False
         self.stop()
-        cmd = [self.python, str(WORKER), str(folder), "--options", json.dumps(self.options)]
+        # -P: not the worker's folder first on the path, where wspx's engines/vllm.py would
+        # stand in for vLLM when vLLM-Omni imports it (seen on Modal: "No module pyarrow")
+        cmd = [self.python, "-P", str(WORKER), str(folder), "--options", json.dumps(self.options)]
         with self.log.open("ab") as log:
             self.proc = subprocess.Popen(
                 cmd,
