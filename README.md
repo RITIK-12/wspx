@@ -330,6 +330,10 @@ memory = 0.85               # share of its GPU; unset, all but what the lab keep
 max_model_len = 8192
 check_pushes = false        # compare transformers and vLLM after every push of edited weights
 
+[lab.omni]                  # vLLM-Omni, when it renders a diffusion model
+offload = "auto"            # weights in host memory when they crowd the GPU; or "model", "layer", "none"
+cache = "cache_dit"         # reuse blocks that barely change between steps: faster, approximate
+
 [render.loop]               # diffusion models; `final` is the other built-in preset
 width = 480
 height = 272

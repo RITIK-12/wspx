@@ -1048,6 +1048,8 @@ class Lab:
             "pipeline": type(self.pipe).__name__,
             "engine": self.renderer.name if self.renderer is not None else self.engine.name,
         }
+        if self.renderer is not None:  # how it renders: batched, cached, compiled, ...
+            ident["engine_options"] = self.renderer.ident()
         key = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:24]
         rel = f"renders/{self.tree_key()}/{key}.json"
         raw = self.store.read_file(rel)

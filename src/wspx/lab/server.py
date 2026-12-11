@@ -642,13 +642,20 @@ def _start_omni(lab: Any, python: str) -> Any:
     import atexit
     import tempfile
 
-    from wspx.lab.engines.omni import OmniRenderer, options_for
+    from wspx.lab.engines.omni import OmniRenderer, options_for, plan_for
 
     if lab.source_dir is None:
         raise RuntimeError("vLLM-Omni serves a pipeline folder; this pipeline has none")
     options, _ = options_for(lab.pipe)
+    how = plan_for(lab.config.lab.omni, lab.pipe, lab.config.render.values())
     root = Path(tempfile.mkdtemp(prefix="wspx-omni-"))
-    renderer = OmniRenderer(python, root, options=options)
+    renderer = OmniRenderer(
+        python,
+        root,
+        options={**options, **how.options},
+        offload=how.offload,
+        adaptive=how.adaptive,
+    )
     atexit.register(renderer.close)  # a lab that ends any way frees vLLM-Omni's GPU memory
     if not lab.tree.state.tensors():  # edited weights load at the first render
         renderer.serve(lab.tree_key(), Path(lab.source_dir))

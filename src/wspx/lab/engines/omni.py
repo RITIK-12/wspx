@@ -13,6 +13,10 @@ reload, not a copy of the model. vLLM-Omni's LoRA path could take low-rank edits
 restart, but it does not yet bind every Wan2.2 layer wspx edits, on both experts.
 
 Probes and edits use the lab's own copy of the pipeline, as they do with Diffusers.
+
+``[lab.omni]`` sets how vLLM-Omni renders: :func:`plan` turns it into ``Omni(...)``
+arguments for this machine (offload when the weights crowd the GPU, guidance batched on one
+GPU or split over two, sequence parallelism over the rest, Cache-DiT when asked).
 """
 
 from __future__ import annotations
@@ -24,9 +28,11 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +46,31 @@ START_TIMEOUT = 3600.0
 """Seconds for the worker to load a pipeline: a 14B two-expert model from disk takes minutes."""
 RENDER_TIMEOUT = 3600.0
 
+OFFLOADS = ("none", "model", "layer")
+OFFLOAD_ARGS: dict[str, dict[str, Any]] = {
+    "none": {},
+    "model": {"enable_cpu_offload": True},
+    "layer": {"enable_layerwise_offload": True},
+}
+PLACEMENT = frozenset(
+    {
+        "enable_cpu_offload",
+        "enable_layerwise_offload",
+        "enable_distributed_layerwise_offload",
+        "diffusion_offload_config",
+        "pin_cpu_memory",
+        "enable_multithread_weight_load",
+        "num_weight_load_threads",
+        "gpu_memory_utilization",
+        "log_level",
+    }
+)
+"""``Omni(...)`` arguments that move weights or set up the engine, not what a render
+computes: renders under any of them are the same, so they are not part of a render's key."""
+OFFLOAD_SHARE = 0.6
+"""``offload = "auto"`` offloads by component when the weights take more than this share of
+the GPU."""
+
 
 class OmniRenderer:
     """One vLLM-Omni worker serving one weight state at a time."""
@@ -52,15 +83,23 @@ class OmniRenderer:
         root: Path,
         *,
         options: dict[str, Any] | None = None,
+        offload: str = "none",
+        adaptive: bool = False,
         env: dict[str, str] | None = None,
         start_timeout: float = START_TIMEOUT,
         render_timeout: float = RENDER_TIMEOUT,
     ) -> None:
+        if offload not in OFFLOADS:
+            raise ValueError(f"offload is one of {', '.join(OFFLOADS)}, not {offload!r}")
         self.python = python
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.options = dict(options or {})
-        """More ``Omni(...)`` arguments (the scheduler's ``flow_shift``)."""
+        """More ``Omni(...)`` arguments (the scheduler's ``flow_shift``, [lab.omni]'s)."""
+        self.offload = offload
+        """Weights held in host memory while not in use: ``none``, ``model``, ``layer``."""
+        self.adaptive = adaptive
+        """Offload a step further when a render runs out of GPU memory, and render again."""
         self.env = env
         self.start_timeout = start_timeout
         self.render_timeout = render_timeout
@@ -69,6 +108,8 @@ class OmniRenderer:
         self.lines: queue.Queue[str | None] = queue.Queue()
         self.serving: str | None = None
         """The tree key whose weights the worker has loaded."""
+        self.loaded: tuple[str, Path] | None = None
+        """The tree key and folder the worker was last started on."""
         self.starts = 0
         self.dropped: set[str] = set()
         """Sampling settings this vLLM-Omni does not take (reported once)."""
@@ -81,9 +122,11 @@ class OmniRenderer:
         if self.serving == key and self.proc is not None and self.proc.poll() is None:
             return False
         self.stop()
+        self.loaded = (key, folder)
         # -P: not the worker's folder first on the path, where wspx's engines/vllm.py would
         # stand in for vLLM when vLLM-Omni imports it (seen on Modal: "No module pyarrow")
-        cmd = [self.python, "-P", str(WORKER), str(folder), "--options", json.dumps(self.options)]
+        args = json.dumps(self.arguments())
+        cmd = [self.python, "-P", str(WORKER), str(folder), "--options", args]
         with self.log.open("ab") as log:
             self.proc = subprocess.Popen(
                 cmd,
@@ -118,7 +161,34 @@ class OmniRenderer:
     def render(self, request: dict[str, Any]) -> tuple[np.ndarray, bool]:
         """Frames (``[frames, h, w, 3]`` uint8) and whether every value was finite, for one
         request (prompt, negative, image and last_image paths, height, width, frames,
-        steps, guidance, seed, and ``extra`` sampling settings it may not take)."""
+        steps, guidance, seed, and ``extra`` sampling settings it may not take). A render
+        that runs out of GPU memory runs again with more offloaded, when that is allowed."""
+        while True:
+            try:
+                return self._render(request)
+            except WspxError as exc:
+                if "out of memory" not in str(exc).lower() or not self._offload_more():
+                    raise
+
+    def _offload_more(self) -> bool:
+        """Restart the worker on the same weights with more of them offloaded; False when
+        that is not allowed or nothing more can be."""
+        at = OFFLOADS.index(self.offload)
+        if not self.adaptive or at + 1 >= len(OFFLOADS) or self.loaded is None:
+            return False
+        self.offload = OFFLOADS[at + 1]
+        key, folder = self.loaded
+        print(
+            "wspx lab: a render ran out of GPU memory; vLLM-Omni restarts with "
+            f"{_OFFLOAD_SAYS[self.offload]}",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.stop()
+        self.serve(key, folder)
+        return True
+
+    def _render(self, request: dict[str, Any]) -> tuple[np.ndarray, bool]:
         if self.proc is None or self.proc.poll() is not None:
             raise WspxError("vLLM-Omni is not running")
         out = self.root / f"frames-{uuid.uuid4().hex[:12]}.npy"
@@ -208,10 +278,45 @@ class OmniRenderer:
             path.write_bytes(data)
         return str(path)
 
+    # ------------------------------------------------------------------ settings
+
+    def arguments(self) -> dict[str, Any]:
+        """Everything ``Omni(...)`` is started with besides the model."""
+        return {**OFFLOAD_ARGS[self.offload], **self.options}
+
+    def ident(self) -> dict[str, Any]:
+        """The arguments that change what a render computes: part of a render's key."""
+        return {k: v for k, v in sorted(self.options.items()) if k not in PLACEMENT}
+
+    def settings(self) -> list[str]:
+        """The arguments in words."""
+        args = self.arguments()
+        said = []
+        if args.get("enable_layerwise_offload") or args.get("enable_distributed_layerwise_offload"):
+            said.append(_OFFLOAD_SAYS["layer"])
+        elif args.get("enable_cpu_offload"):
+            said.append(_OFFLOAD_SAYS["model"])
+        if self.adaptive and self.offload != OFFLOADS[-1]:
+            said.append("more offloaded if a render runs out of GPU memory")
+        if int(args.get("cfg_parallel_size", 1)) > 1:
+            said.append(f"guidance branches on {args['cfg_parallel_size']} GPUs")
+        elif args.get("enable_cfg_batching"):
+            said.append("guidance branches batched")
+        sequence = int(args.get("ulysses_degree", 1)) * int(args.get("ring_degree", 1))
+        if sequence > 1:
+            said.append(f"each step split over {sequence} GPUs")
+        if args.get("cache_backend", "none") != "none":
+            said.append(f"{args['cache_backend']} (approximate)")
+        if args.get("vae_use_tiling"):
+            said.append("VAE tiled")
+        said.append("eager" if args.get("enforce_eager") else "compiled")
+        return said
+
     def describe(self) -> str:
         note = (
-            f"vLLM-Omni renders ({self.python}); an edit restarts it on the edited weights "
-            "(the shards it touched rewritten, the rest linked)"
+            f"vLLM-Omni renders ({self.python}): {', '.join(self.settings())}; an edit "
+            "restarts it on the edited weights (the shards it touched rewritten, the rest "
+            "linked)"
         )
         if self.dropped:
             note += f"; this vLLM-Omni takes no {', '.join(sorted(self.dropped))}"
@@ -233,3 +338,105 @@ def options_for(pipe: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     if ratio is not None:
         extra["boundary_ratio"] = float(ratio)
     return options, extra
+
+
+_OFFLOAD_SAYS = {
+    "none": "every weight on the GPU",
+    "model": "weights offloaded by component",
+    "layer": "weights offloaded by layer",
+}
+
+
+@dataclass
+class Plan:
+    """How vLLM-Omni is started for one lab: ``Omni(...)`` arguments, where its weights
+    start, and whether they may be offloaded further."""
+
+    options: dict[str, Any] = field(default_factory=dict)
+    offload: str = "none"
+    adaptive: bool = False
+
+
+def plan(
+    section: Any,
+    *,
+    weight_bytes: int,
+    heads: int | None,
+    gpus: int,
+    gpu_bytes: int,
+    guided: bool,
+) -> Plan:
+    """``[lab.omni]`` (:class:`wspx.config.OmniSection`) on this machine: ``weight_bytes``
+    of pipeline weights as vLLM-Omni holds them, ``heads`` attention heads in a denoiser
+    block, ``gpus`` GPUs of ``gpu_bytes`` each, and whether every render preset uses
+    guidance."""
+    options: dict[str, Any] = {}
+    cfg = section.cfg_parallel
+    if cfg == "auto":
+        cfg = 2 if gpus >= 2 and guided else 1
+    sequence = section.sequence_parallel
+    if sequence == "auto":  # Ulysses splits the heads: as many GPUs as divide them
+        left = max(1, gpus // cfg)
+        sequence = 1 if heads is None else max(d for d in range(1, left + 1) if heads % d == 0)
+    if cfg * sequence > gpus:
+        raise WspxError(
+            f"[lab.omni] cfg_parallel {cfg} x sequence_parallel {sequence} needs "
+            f"{cfg * sequence} GPUs; this lab has {gpus}"
+        )
+    if cfg > 1:
+        options["cfg_parallel_size"] = cfg
+    elif section.cfg_batching:
+        options["enable_cfg_batching"] = True
+    if sequence > 1:
+        options["ulysses_degree"] = sequence
+    if section.cache != "none":
+        options["cache_backend"] = section.cache
+        if section.cache_config:
+            options["cache_config"] = dict(section.cache_config)
+    if not section.compile:
+        options["enforce_eager"] = True
+    if section.vae_tiling:
+        options["vae_use_tiling"] = True
+    options.update(section.options)
+    custom = any(key in section.options for key in PLACEMENT if "offload" in key)
+    offload = section.offload
+    if offload == "auto":
+        offload = "model" if gpu_bytes and weight_bytes > OFFLOAD_SHARE * gpu_bytes else "none"
+    return Plan(options, offload, adaptive=section.offload == "auto" and not custom)
+
+
+def pipeline_size(pipe: Any) -> tuple[int, int | None]:
+    """A pipeline's weights in bytes as vLLM-Omni holds them (bfloat16), and the attention
+    heads of its denoiser's blocks."""
+    import torch
+
+    modules: Iterable[Any] = (getattr(pipe, "components", None) or {}).values()
+    count = 0
+    seen: set[int] = set()
+    for module in modules:
+        if isinstance(module, torch.nn.Module):
+            for param in module.parameters():
+                if id(param) not in seen:
+                    seen.add(id(param))
+                    count += param.numel()
+    config = getattr(getattr(pipe, "transformer", None), "config", None)
+    heads = getattr(config, "num_attention_heads", None)
+    return 2 * count, int(heads) if heads else None
+
+
+def plan_for(section: Any, pipe: Any, presets: Iterable[Any]) -> Plan:
+    """:func:`plan` for this machine's GPUs and this pipeline."""
+    import torch
+
+    gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    gpu_bytes = torch.cuda.get_device_properties(0).total_memory if gpus else 0
+    weight_bytes, heads = pipeline_size(pipe)
+    guided = all(float(p.guidance) > 1.0 for p in presets)
+    return plan(
+        section,
+        weight_bytes=weight_bytes,
+        heads=heads,
+        gpus=max(gpus, 1),
+        gpu_bytes=gpu_bytes,
+        guided=guided,
+    )

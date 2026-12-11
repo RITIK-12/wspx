@@ -8,6 +8,7 @@ weights reached the engine."""
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import textwrap
@@ -25,7 +26,7 @@ pytest.importorskip("av")
 from tests.lab.tiny_pipelines import wan22_i2v  # noqa: E402
 from wspx.config import WspxConfig  # noqa: E402
 from wspx.errors import WspxError  # noqa: E402
-from wspx.lab.engines import omni_worker  # noqa: E402
+from wspx.lab.engines import omni, omni_worker  # noqa: E402
 from wspx.lab.engines.omni import OmniRenderer, options_for  # noqa: E402
 from wspx.lab.sdk import open_lab  # noqa: E402
 
@@ -53,10 +54,22 @@ class Omni:
         from diffusers import DiffusionPipeline
 
         self.options = options
+        if os.environ.get("FAKE_OMNI_ARGS"):  # every start's arguments, one line each
+            import json
+
+            with open(os.environ["FAKE_OMNI_ARGS"], "a") as f:
+                f.write(json.dumps(options, sort_keys=True) + "\\n")
         self.pipe = DiffusionPipeline.from_pretrained(model, dtype=torch.float32)
         self.pipe.set_progress_bar_config(disable=True)
 
     def generate(self, prompt, params):
+        fits = os.environ.get("FAKE_OMNI_FITS")  # the offload a render needs to fit
+        if fits == "model" and not (
+            self.options.get("enable_cpu_offload") or self.options.get("enable_layerwise_offload")
+        ):
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.32 GiB.")
+        if fits == "never":
+            raise RuntimeError("CUDA out of memory. Tried to allocate 9.00 GiB.")
         media = prompt.get("multi_modal_data", {})
         args = {
             "prompt": prompt["prompt"],
@@ -128,9 +141,10 @@ def make_lab(checkpoint: Path, tmp_path: Path, engine: str = "auto") -> Any:
     )
 
 
-def with_omni(lab: Any, root: Path, env: dict[str, str]) -> OmniRenderer:
+def with_omni(lab: Any, root: Path, env: dict[str, str], **kw: Any) -> OmniRenderer:
     options, _ = options_for(lab.pipe)
-    renderer = OmniRenderer(sys.executable, root, options=options, env=env, start_timeout=300)
+    options.update(kw.pop("options", {}))
+    renderer = OmniRenderer(sys.executable, root, options=options, env=env, start_timeout=300, **kw)
     lab.renderer = renderer
     return renderer
 
@@ -213,6 +227,167 @@ class TestOmni:
             WspxError, match="vLLM-Omni did not start on pipe: RuntimeError: no GPU"
         ):
             render(lab)
+
+    def test_options_reach_omni_and_key_its_renders(
+        self, checkpoint: Path, tmp_path: Path, fake_env: dict[str, str]
+    ) -> None:
+        seen = tmp_path / "args.jsonl"
+        env = {**fake_env, "FAKE_OMNI_ARGS": str(seen)}
+        lab = make_lab(checkpoint, tmp_path)
+        renderer = with_omni(
+            lab, tmp_path / "omni", env, options={"enable_cfg_batching": True}, offload="model"
+        )
+        try:
+            batched = render(lab)
+            started = json.loads(seen.read_text().splitlines()[0])
+            assert started["enable_cfg_batching"] is True
+            assert started["enable_cpu_offload"] is True
+            assert batched.data["engine_options"]["enable_cfg_batching"] is True
+            assert "enable_cpu_offload" not in batched.data["engine_options"]  # placement only
+            assert "guidance branches batched" in lab.status().summary
+            assert "weights offloaded by component" in lab.status().summary
+
+            renderer.offload = "none"  # where the weights are does not change the frames
+            assert "cached" in render(lab).summary
+            renderer.options["vae_use_tiling"] = True  # how they are decoded does
+            assert "cached" not in render(lab).summary
+        finally:
+            renderer.close()
+
+    def test_a_render_out_of_gpu_memory_offloads_more(
+        self, checkpoint: Path, tmp_path: Path, fake_env: dict[str, str]
+    ) -> None:
+        seen = tmp_path / "args.jsonl"
+        env = {**fake_env, "FAKE_OMNI_ARGS": str(seen), "FAKE_OMNI_FITS": "model"}
+        lab = make_lab(checkpoint, tmp_path)
+        renderer = with_omni(lab, tmp_path / "omni", env, adaptive=True)
+        try:
+            first = render(lab)
+            assert renderer.offload == "model"
+            assert renderer.starts == 2  # restarted once, on the same weights
+            starts = [json.loads(line) for line in seen.read_text().splitlines()]
+            assert "enable_cpu_offload" not in starts[0]
+            assert starts[1]["enable_cpu_offload"] is True
+            lab.renderer = None  # the same frames Diffusers renders
+            assert render(lab).data["sheet"]["oid"] == first.data["sheet"]["oid"]
+        finally:
+            renderer.close()
+
+    def test_offload_stops_where_it_is_told(
+        self, checkpoint: Path, tmp_path: Path, fake_env: dict[str, str]
+    ) -> None:
+        lab = make_lab(checkpoint, tmp_path, engine="vllm-omni")
+        env = {**fake_env, "FAKE_OMNI_FITS": "model"}
+        renderer = with_omni(lab, tmp_path / "fixed", env)  # adaptive off: no second try
+        try:
+            with pytest.raises(WspxError, match="out of memory"):
+                render(lab)
+            assert renderer.starts == 1
+        finally:
+            renderer.close()
+        renderer = with_omni(
+            lab, tmp_path / "never", {**fake_env, "FAKE_OMNI_FITS": "never"}, adaptive=True
+        )
+        try:
+            with pytest.raises(WspxError, match="out of memory"):
+                render(lab)
+            assert renderer.offload == "layer"  # tried every level, then gave up
+            assert renderer.starts == 3
+        finally:
+            renderer.close()
+
+
+GIB = 1 << 30
+
+
+def section(**kw: Any) -> Any:
+    from wspx.config import OmniSection
+
+    return OmniSection(**kw)
+
+
+def planned(sec: Any = None, **kw: Any) -> omni.Plan:
+    facts = {"weight_bytes": 20 * GIB, "heads": 40, "gpus": 1, "gpu_bytes": 80 * GIB}
+    return omni.plan(sec or section(), **{**facts, "guided": True, **kw})
+
+
+class TestOmniPlan:
+    def test_one_gpu_batches_the_guidance_branches(self) -> None:
+        how = planned()
+        assert how.options == {"enable_cfg_batching": True}
+        assert (how.offload, how.adaptive) == ("none", True)
+
+    def test_weights_that_crowd_the_gpu_start_offloaded(self) -> None:
+        how = planned(weight_bytes=64 * GIB)  # Wan2.2 A14B on an 80 GB A100
+        assert (how.offload, how.adaptive) == ("model", True)
+        assert planned(weight_bytes=40 * GIB).offload == "none"
+        assert planned(section(offload="layer")).offload == "layer"
+        assert not planned(section(offload="none")).adaptive
+
+    def test_more_gpus_split_the_guidance_then_each_step(self) -> None:
+        assert planned(gpus=2).options == {"cfg_parallel_size": 2}
+        assert planned(gpus=4).options == {"cfg_parallel_size": 2, "ulysses_degree": 2}
+        assert planned(gpus=8).options == {"cfg_parallel_size": 2, "ulysses_degree": 4}
+        assert planned(gpus=8, heads=12).options["ulysses_degree"] == 4
+        assert planned(gpus=8, heads=10).options["ulysses_degree"] == 2  # divides the heads
+        assert "ulysses_degree" not in planned(gpus=8, heads=None).options
+        unguided = planned(gpus=2, guided=False).options
+        assert unguided == {"enable_cfg_batching": True, "ulysses_degree": 2}
+        assert planned(section(cfg_parallel=1, sequence_parallel=1), gpus=8).options == {
+            "enable_cfg_batching": True
+        }
+        with pytest.raises(WspxError, match="needs 8 GPUs; this lab has 2"):
+            planned(section(cfg_parallel=2, sequence_parallel=4), gpus=2)
+
+    def test_cache_compile_tiling_and_more_options(self) -> None:
+        how = planned(
+            section(
+                cache="cache_dit",
+                cache_config={"residual_diff_threshold": 0.12},
+                compile=False,
+                vae_tiling=True,
+                cfg_batching=False,
+                options={"diffusion_attention_backend": "FLASH_ATTN"},
+            )
+        )
+        assert how.options == {
+            "cache_backend": "cache_dit",
+            "cache_config": {"residual_diff_threshold": 0.12},
+            "enforce_eager": True,
+            "vae_use_tiling": True,
+            "diffusion_attention_backend": "FLASH_ATTN",
+        }
+
+    def test_an_offload_of_its_own_is_kept(self) -> None:
+        how = planned(section(options={"enable_layerwise_offload": True}), weight_bytes=64 * GIB)
+        assert how.options["enable_layerwise_offload"] is True
+        assert not how.adaptive
+
+    def test_the_pipeline_size(self, checkpoint: Path, tmp_path: Path) -> None:
+        lab = make_lab(checkpoint, tmp_path)
+        weight_bytes, heads = omni.pipeline_size(lab.pipe)
+        params = {
+            id(p): p.numel()
+            for m in lab.pipe.components.values()
+            if isinstance(m, torch.nn.Module)
+            for p in m.parameters()
+        }
+        assert weight_bytes == 2 * sum(params.values())
+        assert heads == lab.pipe.transformer.config.num_attention_heads
+
+    def test_the_config_section(self) -> None:
+        config = WspxConfig.from_toml(
+            '[lab.omni]\noffload = "model"\ncfg_parallel = 2\ncache = "cache_dit"\n'
+            "[lab.omni.cache_config]\nmax_warmup_steps = 6\n"
+        )
+        assert config.lab.omni.offload == "model"
+        assert config.lab.omni.cfg_parallel == 2
+        assert config.lab.omni.cache_config == {"max_warmup_steps": 6}
+        assert WspxConfig().lab.omni.sequence_parallel == "auto"
+        with pytest.raises(Exception, match="cfg_parallel"):
+            WspxConfig.from_toml("[lab.omni]\ncfg_parallel = 0\n")
+        with pytest.raises(Exception, match="cache"):
+            WspxConfig.from_toml('[lab.omni]\ncache = "tea_cache"\n')
 
 
 class TestPlan:

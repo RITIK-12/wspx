@@ -173,6 +173,43 @@ class VllmSection(_Section):
     400. Slower, and only where this vLLM build has such kernels for the model's layers."""
 
 
+GpuCount = Annotated[int, Field(ge=1, le=64)]
+
+
+class OmniSection(_Section):
+    """vLLM-Omni, when it renders a diffusion pipeline: how it renders faster and fits the
+    GPU. Renders made under other settings are kept apart, except for ``offload``, which
+    moves weights and leaves the frames as they are."""
+
+    offload: Literal["auto", "none", "model", "layer"] = "auto"
+    """Weights kept in host memory while they are not in use. ``model``: only the component
+    running is on the GPU (one Wan2.2 expert at a time; the text encoder and VAE between
+    them), seconds a render. ``layer``: one block at a time, slow, for a component too big
+    for the GPU. ``auto``: ``model`` when the pipeline's weights take more than 60% of the
+    GPU, ``none`` otherwise, and one step further when a render runs out of GPU memory
+    (vLLM-Omni restarts and the render runs again)."""
+    cfg_batching: bool = True
+    """Both guidance branches (prompt and negative prompt) as one batched denoiser call on
+    pipelines vLLM-Omni batches them for (Wan2.2): one call a step instead of two."""
+    cfg_parallel: GpuCount | Literal["auto"] = "auto"
+    """GPUs the guidance branches run on: ``auto`` is 2 when the lab has two GPUs or more
+    and every render preset uses guidance, 1 otherwise."""
+    sequence_parallel: GpuCount | Literal["auto"] = "auto"
+    """GPUs each denoiser call is split over (Ulysses sequence parallelism): ``auto`` is
+    the lab's GPUs left after ``cfg_parallel``, or the most of them that divides the
+    attention heads."""
+    cache: Literal["none", "cache_dit"] = "none"
+    """``cache_dit`` reuses a block's output from the step before when it barely changes
+    (Cache-DiT): faster, and approximate. Its settings go in ``cache_config``."""
+    cache_config: dict[str, Any] = Field(default_factory=dict)
+    compile: bool = True
+    """torch.compile on the denoiser's blocks, done at the first render of each size."""
+    vae_tiling: bool = False
+    """Decode frames tile by tile: less GPU memory for large videos, seams possible."""
+    options: dict[str, Any] = Field(default_factory=dict)
+    """More ``Omni(...)`` arguments, as vLLM-Omni names them; they win over the above."""
+
+
 class LabSection(_Section):
     engine: Literal["auto", "hf", "vllm", "vllm-omni"] = "auto"
     """What generates: ``generate``, test suites, check's smoke prompts and ``run`` scripts'
@@ -183,6 +220,7 @@ class LabSection(_Section):
     grep) always use transformers. A diffusion pipeline renders on ``vllm-omni`` (``auto``:
     where it is installed and there is a GPU) or with Diffusers in the lab (``hf``)."""
     vllm: VllmSection = Field(default_factory=VllmSection)
+    omni: OmniSection = Field(default_factory=OmniSection)
     device: str = Field(default="auto", pattern=r"^(auto|cpu|mps|cuda(:\d+)?)$")
     """Where transformers holds the lab's model: ``auto`` is CUDA, then Apple's MPS, then
     the CPU; or ``cpu``, ``mps``, ``cuda``, ``cuda:N``. ``WSPX_DEVICE`` overrides ``auto``."""
